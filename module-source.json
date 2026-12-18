@@ -1,0 +1,36 @@
+{
+  "category:modules": [
+    {
+      "id": "prism8-theme-jailbreak",
+      "name": "Prism 8 — Theme Jailbreak",
+      "pkg": "com.prism8.theme.jailbreak",
+      "file": "prism8-theme-jailbreak.8spine",
+      "download": "prism8-theme-jailbreak.8spine",
+      "version": "v1.0.0",
+      "code": 100,
+      "type": "MODULE",
+      "author": "Prism 8",
+      "description": "Prism 8 — a code-driven theme studio and appearance-jailbreak module for 8SPINE on iOS.",
+      "tags": [
+        "THEME",
+        "CODE",
+        "CUSTOMIZATION",
+        "IOS"
+      ],
+      "featured": false,
+      "trusted": false,
+      "nsfw": false,
+      "size": 109101,
+      "lang": "all",
+      "folder": "dist",
+      "sources": [
+        {
+          "name": "Prism 8 — Theme Jailbreak",
+          "lang": "all",
+          "id": "prism8-theme-jailbreak",
+          "baseUrl": "."
+        }
+      ]
+    }
+  ]
+}

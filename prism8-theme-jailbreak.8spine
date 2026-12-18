@@ -1,0 +1,3431 @@
+/* Prism 8 — Theme Jailbreak for 8SPINE (iOS)
+ * Version 1.0.0 · built 2026-12-18T21:37:04.157Z
+ * @8spine-meta
+ * type: MODULE
+ * category: modules
+ * featured: false
+ * trusted: false
+ * nsfw: false
+ */
+(function () {
+"use strict";
+
+/* ===== core.js ===== */
+/* ==========================================================================
+ * Prism 8 — core: globals, helpers, logging, storage, timers
+ * ========================================================================== */
+
+var g = (typeof globalThis !== "undefined") ? globalThis : ((typeof global !== "undefined") ? global : window);
+
+var VERSION = "1.0.0";
+var MODULE_ID = "prism8-theme-jailbreak";
+var CONFIG_KEY = "prism8_config_v1";
+var IDS_KEY = "prism8_ids_v1";
+var LOG_LIMIT = 120;
+
+// If the module is evaluated twice in one app session, keep the first runtime.
+if (g.__PRISM8__ && g.__PRISM8__.installed) {
+  return;
+}
+
+function isFn(x) {
+  return typeof x === "function";
+}
+
+function isObj(x) {
+  return !!x && (typeof x === "object" || typeof x === "function");
+}
+
+function hasOwn(o, k) {
+  return Object.prototype.hasOwnProperty.call(o, k);
+}
+
+function assign(target) {
+  target = target || {};
+  for (var i = 1; i < arguments.length; i++) {
+    var src = arguments[i];
+    if (!src || typeof src !== "object") continue;
+    for (var k in src) {
+      if (hasOwn(src, k)) target[k] = src[k];
+    }
+  }
+  return target;
+}
+
+function shallowCopy(o) {
+  return assign({}, o);
+}
+
+function errMsg(e) {
+  if (e === null || e === undefined) return "Unknown error";
+  if (typeof e === "string") return e;
+  if (e.message) return String(e.message);
+  try {
+    return String(e);
+  } catch (e2) {
+    return "Unknown error";
+  }
+}
+
+function isRegExp(v) {
+  return !!v && Object.prototype.toString.call(v) === "[object RegExp]";
+}
+
+function formatArg(v) {
+  if (typeof v === "string") return v;
+  if (v === null || v === undefined) return String(v);
+  try {
+    if (typeof v === "object") {
+      var s = JSON.stringify(v);
+      if (s !== undefined) return s.length > 700 ? s.slice(0, 700) + "…" : s;
+    }
+    return String(v);
+  } catch (e) {
+    return String(v);
+  }
+}
+
+function formatArgs(args) {
+  var out = [];
+  for (var i = 0; i < args.length; i++) out.push(formatArg(args[i]));
+  return out.join(" ");
+}
+
+function pad2(n) {
+  return n < 10 ? "0" + n : String(n);
+}
+
+function clockStamp() {
+  try {
+    var d = new Date();
+    return pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+  } catch (e) {
+    return "--:--:--";
+  }
+}
+
+function safeConsole(level, text) {
+  try {
+    var c = g.console;
+    if (c && typeof c[level] === "function") c[level](text);
+  } catch (e) {}
+}
+
+function log(msg) {
+  safeConsole("log", "[Prism8] " + msg);
+}
+
+function warnLog(msg) {
+  safeConsole("warn", "[Prism8] " + msg);
+}
+
+/* --------------------------------------------------------------------------
+ * Log ring buffer (shown in the Studio "Log" tab)
+ * -------------------------------------------------------------------------- */
+
+var logs = [];
+
+function pushLog(text, level) {
+  var entry = { t: clockStamp(), level: level || "info", msg: String(text) };
+  logs.push(entry);
+  if (logs.length > LOG_LIMIT) logs.splice(0, logs.length - LOG_LIMIT);
+  return entry;
+}
+
+/* --------------------------------------------------------------------------
+ * Runtime state
+ * -------------------------------------------------------------------------- */
+
+var state = {
+  started: false,
+  configLoaded: false,
+  ready: false,
+  savedApplied: false,
+  scanStarted: false,
+  scanDone: false,
+  scanned: 0,
+  scanReq: null,
+  cachedIds: [],
+  idsGate: false,
+  reqPollTries: 0,
+  shutdown: false,
+
+  React: null,
+  createElement: null,
+  Fragment: null,
+  RN: null,
+  jsxHookCount: 0,
+  createElementHookCount: 0,
+  ceTargets: [],
+  jsxTargets: [],
+  themeTokens: 0,
+
+  OrigSettings: null,
+  WrappedSettings: null,
+  settingsFoundAt: 0,
+  settingsRenders: 0,
+  rowInjected: false,
+  rowInjectFails: 0,
+  nonFunctionSettingsLogged: false,
+
+  activeEnv: null,
+  envGen: 0,
+  applyCount: 0,
+  lastError: null,
+
+  timers: [],
+  intervals: [],
+  wireLastAt: 0,
+  wireQueued: false,
+  idsDirty: false,
+  idsSaveQueued: false,
+
+  storage: null,
+  storageChecked: false,
+  cachedStats: {}
+};
+
+var runtime = {
+  installed: true,
+  id: MODULE_ID,
+  version: VERSION,
+  state: state,
+  logs: logs
+};
+
+g.__PRISM8__ = runtime;
+
+/* --------------------------------------------------------------------------
+ * Timers (tracked so shutdown() can stop background work)
+ * -------------------------------------------------------------------------- */
+
+function schedule(fn, ms) {
+  if (state.shutdown) return null;
+  var id = setTimeout(function () {
+    if (state.shutdown) return;
+    try {
+      fn();
+    } catch (e) {
+      warnLog("timer: " + errMsg(e));
+    }
+  }, ms);
+  state.timers.push(id);
+  return id;
+}
+
+function repeat(fn, ms) {
+  if (state.shutdown) return null;
+  var id = setInterval(function () {
+    if (state.shutdown) return;
+    try {
+      fn();
+    } catch (e) {
+      warnLog("interval: " + errMsg(e));
+    }
+  }, ms);
+  state.intervals.push(id);
+  return id;
+}
+
+function clearRuntimeTimers() {
+  var i;
+  for (i = 0; i < state.timers.length; i++) {
+    try { clearTimeout(state.timers[i]); } catch (e) {}
+  }
+  for (i = 0; i < state.intervals.length; i++) {
+    try { clearInterval(state.intervals[i]); } catch (e) {}
+  }
+  state.timers = [];
+  state.intervals = [];
+}
+
+/* --------------------------------------------------------------------------
+ * AsyncStorage discovery + safe get/set
+ * -------------------------------------------------------------------------- */
+
+function isStoreLike(x) {
+  return !!x && typeof x.getItem === "function" && typeof x.setItem === "function";
+}
+
+function findStorage() {
+  if (state.storageChecked) return state.storage;
+  state.storageChecked = true;
+  var out = null;
+  function pick(x) {
+    if (out || !x) return;
+    try {
+      if (isStoreLike(x)) {
+        out = x;
+        return;
+      }
+      if (isStoreLike(x.default)) out = x.default;
+    } catch (e) {}
+  }
+  var names = ["RNCAsyncStorage", "AsyncStorage", "RCTAsyncLocalStorage", "PlatformLocalStorage"];
+  var i;
+  try { pick(g.AsyncStorage); } catch (e0) {}
+  try { if (g.NativeModules) for (i = 0; i < names.length && !out; i++) pick(g.NativeModules[names[i]]); } catch (e1) {}
+  try {
+    if (typeof g.__turboModuleProxy === "function") {
+      for (i = 0; i < names.length && !out; i++) {
+        try { pick(g.__turboModuleProxy(names[i])); } catch (e2) {}
+      }
+    }
+  } catch (e3) {}
+  try {
+    if (g.nativeModuleProxy) {
+      for (i = 0; i < names.length && !out; i++) {
+        try { pick(g.nativeModuleProxy[names[i]]); } catch (e4) {}
+      }
+    }
+  } catch (e5) {}
+  state.storage = out;
+  return out;
+}
+
+function storageGet(key) {
+  return new Promise(function (resolve) {
+    if (state.shutdown) return resolve(null);
+    var s = null;
+    try { s = findStorage(); } catch (e) {}
+    if (!s) return resolve(null);
+    try {
+      var ret = s.getItem(key);
+      if (ret && typeof ret.then === "function") {
+        ret.then(function (v) {
+          resolve(v === undefined || v === null ? null : v);
+        }, function () {
+          resolve(null);
+        });
+      } else {
+        resolve(ret === undefined || ret === null ? null : ret);
+      }
+    } catch (e2) {
+      resolve(null);
+    }
+  });
+}
+
+function storageSet(key, value) {
+  return new Promise(function (resolve) {
+    if (state.shutdown) return resolve(false);
+    var s = null;
+    try { s = findStorage(); } catch (e) {}
+    if (!s) return resolve(false);
+    try {
+      var text = typeof value === "string" ? value : JSON.stringify(value);
+      var ret = s.setItem(key, text);
+      if (ret && typeof ret.then === "function") {
+        ret.then(function () { resolve(true); }, function () { resolve(false); });
+      } else {
+        resolve(true);
+      }
+    } catch (e2) {
+      resolve(false);
+    }
+  });
+}
+
+function storageRemove(key) {
+  return new Promise(function (resolve) {
+    if (state.shutdown) return resolve(false);
+    var s = null;
+    try { s = findStorage(); } catch (e) {}
+    if (!s || typeof s.removeItem !== "function") return resolve(false);
+    try {
+      var ret = s.removeItem(key);
+      if (ret && typeof ret.then === "function") {
+        ret.then(function () { resolve(true); }, function () { resolve(false); });
+      } else {
+        resolve(true);
+      }
+    } catch (e2) {
+      resolve(false);
+    }
+  });
+}
+
+/* ===== presets.js ===== */
+/* ==========================================================================
+ * Prism 8 — palettes, presets and starter code
+ * ========================================================================== */
+
+var COLOR_FIELDS = [
+  { key: "accent", label: "Accent", hint: "Buttons, highlights, toggles" },
+  { key: "background", label: "Background", hint: "Main screen background" },
+  { key: "card", label: "Card", hint: "Cards, rows and headers" },
+  { key: "cardAlt", label: "Card alt", hint: "Inputs and secondary surfaces" },
+  { key: "text", label: "Text", hint: "Primary text" },
+  { key: "muted", label: "Muted", hint: "Secondary text and icons" },
+  { key: "border", label: "Border", hint: "Dividers and outlines" },
+  { key: "accentText", label: "On accent", hint: "Text and icons on accent" }
+];
+
+var COLOR_KEYS = [
+  "background", "card", "cardAlt", "text", "muted", "accent", "accentText",
+  "border", "danger", "success", "warning"
+];
+
+var SCALE_KEYS = ["fontScale", "radiusScale"];
+
+var PALETTE_KEYS = COLOR_KEYS.concat(SCALE_KEYS);
+
+var DEFAULT_PALETTE = {
+  background: "#0B0C12",
+  card: "#151722",
+  cardAlt: "#1D2030",
+  text: "#F4F5FA",
+  muted: "#989CB0",
+  accent: "#FF3D7F",
+  accentText: "#FFFFFF",
+  border: "#2A2E42",
+  danger: "#FF5A5F",
+  success: "#38D996",
+  warning: "#FFB020",
+  fontScale: 1,
+  radiusScale: 1
+};
+
+function isColorLike(v) {
+  if (typeof v !== "string") return false;
+  var s = v.trim();
+  if (!s || s.length > 48) return false;
+  return /^#([0-9a-f]{3,8})$/i.test(s) ||
+    /^rgba?\([^)]+\)$/i.test(s) ||
+    /^hsla?\([^)]+\)$/i.test(s) ||
+    /^[a-z]+$/i.test(s);
+}
+
+function tidyColorInput(v) {
+  if (typeof v !== "string") return v;
+  var s = v.trim();
+  if (/^[0-9a-f]{3,8}$/i.test(s)) return "#" + s;
+  return s;
+}
+
+function clampNumber(v, min, max, fallback) {
+  var n = typeof v === "number" ? v : parseFloat(v);
+  if (!isFinite(n)) return fallback;
+  if (n < min) return min;
+  if (n > max) return max;
+  return n;
+}
+
+function normalizePalette(input) {
+  input = input || {};
+  var out = {};
+  var i, key, v;
+  for (i = 0; i < COLOR_KEYS.length; i++) {
+    key = COLOR_KEYS[i];
+    v = input[key];
+    if (typeof v === "string" && isColorLike(v)) {
+      out[key] = tidyColorInput(v);
+    } else {
+      out[key] = DEFAULT_PALETTE[key];
+    }
+  }
+  out.fontScale = clampNumber(input.fontScale, 0.7, 1.6, DEFAULT_PALETTE.fontScale);
+  out.radiusScale = clampNumber(input.radiusScale, 0, 3, DEFAULT_PALETTE.radiusScale);
+  return out;
+}
+
+function copyPalette(p) {
+  var out = {};
+  for (var i = 0; i < PALETTE_KEYS.length; i++) out[PALETTE_KEYS[i]] = p[PALETTE_KEYS[i]];
+  return out;
+}
+
+function sanitizeLiveTheme(theme, base) {
+  var out = normalizePalette(base);
+  if (!theme || typeof theme !== "object") return out;
+  var i, key, v;
+  for (i = 0; i < COLOR_KEYS.length; i++) {
+    key = COLOR_KEYS[i];
+    v = theme[key];
+    if (typeof v === "string" && isColorLike(v)) out[key] = tidyColorInput(v);
+  }
+  out.fontScale = clampNumber(theme.fontScale, 0.7, 1.6, out.fontScale);
+  out.radiusScale = clampNumber(theme.radiusScale, 0, 3, out.radiusScale);
+  return out;
+}
+
+/* --------------------------------------------------------------------------
+ * Starter code
+ * -------------------------------------------------------------------------- */
+
+var DEFAULT_CODE = [
+  "// Prism 8 runs this code every time you tap Apply.",
+  "// `theme` is a live copy of the palette. Mutate it to go beyond the Style tab:",
+  "//",
+  '//   theme.accent = "#00E5FF";',
+  '//   theme.fontScale = 1.04;',
+  "//   theme.radiusScale = 1.4;",
+  "//",
+  "// Add rules that match elements and merge style / props into them:",
+  "//",
+  "//   rule({",
+  '//     match: { type: "Text", text: /settings/i },',
+  '//     style: { color: theme.accent, letterSpacing: 1 }',
+  "//   });",
+  "//",
+  "// Hook every element before it renders:",
+  "//",
+  "//   onElement(function (el) {",
+  '//     if (el.typeName === "Text" && el.props.adjustsFontSizeToFit) {',
+  "//       el.props.minimumFontScale = 0.7;",
+  "//     }",
+  "//   });",
+  "//",
+  '// Replace text inside any label:  text("Old label", "New label");',
+  "//",
+  "// Open Presets → API cheat sheet for the full list of helpers."
+].join("\n");
+
+/* --------------------------------------------------------------------------
+ * Presets
+ * -------------------------------------------------------------------------- */
+
+var PRESETS = [
+  {
+    id: "prism-midnight",
+    name: "Prism Midnight",
+    description: "Deep blue-black surfaces with a hot pink accent. The default Prism look.",
+    palette: assign({}, DEFAULT_PALETTE),
+    code: DEFAULT_CODE
+  },
+  {
+    id: "amoled-ink",
+    name: "AMOLED Ink",
+    description: "True black backgrounds, near-black cards and electric lavender highlights.",
+    palette: {
+      background: "#000000",
+      card: "#09090B",
+      cardAlt: "#131316",
+      text: "#F5F5F7",
+      muted: "#8B8B94",
+      accent: "#B388FF",
+      accentText: "#0A0A0F",
+      border: "#1C1C21",
+      danger: "#FF5C5C",
+      success: "#4ADE80",
+      warning: "#FACC15",
+      fontScale: 1,
+      radiusScale: 1
+    },
+    code: [
+      "// AMOLED Ink — true black surfaces, lavender highlights.",
+      'theme.background = "#000000";',
+      'theme.card = "#09090B";',
+      'theme.border = "#1C1C21";',
+      "",
+      "// Strip borders from surfaces that are already pure black.",
+      "rule({",
+      '  match: { style: { backgroundColor: "#000000" } },',
+      "  style: { borderWidth: 0 }",
+      "});"
+    ].join("\n")
+  },
+  {
+    id: "paper",
+    name: "Paper",
+    description: "A warm light theme: parchment backgrounds, ink text and a rust accent.",
+    palette: {
+      background: "#F3EEE4",
+      card: "#FFFCF5",
+      cardAlt: "#E9E1D2",
+      text: "#2A241D",
+      muted: "#786D5E",
+      accent: "#C2410C",
+      accentText: "#FFFFFF",
+      border: "#D8CCB9",
+      danger: "#B91C1C",
+      success: "#15803D",
+      warning: "#B45309",
+      fontScale: 1,
+      radiusScale: 0.85
+    },
+    code: [
+      "// Paper — warm light theme with slightly tighter corners.",
+      "// Rules run after palette remapping, so you can match mapped colors.",
+      "rule({",
+      '  match: { style: { backgroundColor: "#FFFCF5" } },',
+      "  style: { borderColor: theme.border, borderWidth: 1 }",
+      "});"
+    ].join("\n")
+  },
+  {
+    id: "dracula",
+    name: "Dracula",
+    description: "The classic purple-grey palette with pink highlights and softer outlines.",
+    palette: {
+      background: "#282A36",
+      card: "#21222C",
+      cardAlt: "#343746",
+      text: "#F8F8F2",
+      muted: "#A6AAC2",
+      accent: "#FF79C6",
+      accentText: "#1E1F29",
+      border: "#44475A",
+      danger: "#FF5555",
+      success: "#50FA7B",
+      warning: "#F1FA8C",
+      fontScale: 0.98,
+      radiusScale: 1
+    },
+    code: [
+      "// Dracula — tighter type and softened outlines.",
+      "theme.fontScale = 0.98;",
+      "rule({",
+      '  match: { style: { borderColor: "#44475A" } },',
+      '  style: { borderColor: "#6272A4" }',
+      "});"
+    ].join("\n")
+  },
+  {
+    id: "mint-glass",
+    name: "Mint Glass",
+    description: "Dark teal glass with mint accents and extra-rounded corners.",
+    palette: {
+      background: "#07110F",
+      card: "#0D1B18",
+      cardAlt: "#132723",
+      text: "#ECFFF8",
+      muted: "#8FB8AB",
+      accent: "#32E6B0",
+      accentText: "#04130E",
+      border: "#1C3A33",
+      danger: "#FF6B6B",
+      success: "#7CFFCB",
+      warning: "#FFD166",
+      fontScale: 1,
+      radiusScale: 1.45
+    },
+    code: [
+      "// Mint Glass — rounder shapes and a brighter outline.",
+      "theme.radiusScale = 1.45;",
+      "rule({",
+      '  match: { style: { borderColor: "#1C3A33" } },',
+      '  style: { borderColor: "#2E6B5C" }',
+      "});",
+      "",
+      "// Keep large headings readable on small screens.",
+      "onElement(function (el) {",
+      '  if (el.typeName === "Text" && el.props.adjustsFontSizeToFit) {',
+      "    el.props.minimumFontScale = 0.7;",
+      "  }",
+      "});"
+    ].join("\n")
+  },
+  {
+    id: "neon-arcade",
+    name: "Neon Arcade",
+    description: "Near-black violet with cyan highlights, chunky corners and a text remix.",
+    palette: {
+      background: "#0A0612",
+      card: "#160C26",
+      cardAlt: "#211235",
+      text: "#F7EEFF",
+      muted: "#B69BD9",
+      accent: "#00F0FF",
+      accentText: "#04141A",
+      border: "#3A2060",
+      danger: "#FF4D8D",
+      success: "#5CFF9D",
+      warning: "#FFE066",
+      fontScale: 1.02,
+      radiusScale: 1.8
+    },
+    code: [
+      "// Neon Arcade — chunky corners, bigger type and a brand remix.",
+      "theme.radiusScale = 1.8;",
+      "theme.fontScale = 1.02;",
+      'text("8SPINE", "8SPINE ✦");'
+    ].join("\n")
+  }
+];
+
+function findPreset(id) {
+  for (var i = 0; i < PRESETS.length; i++) {
+    if (PRESETS[i].id === id) return PRESETS[i];
+  }
+  return null;
+}
+
+/* ===== config.js ===== */
+/* ==========================================================================
+ * Prism 8 — persisted configuration
+ * ========================================================================== */
+
+function defaultConfig() {
+  return {
+    version: 1,
+    code: DEFAULT_CODE,
+    palette: normalizePalette(DEFAULT_PALETTE),
+    enabled: true,
+    showFab: true,
+    preset: "prism-midnight",
+    updatedAt: 0
+  };
+}
+
+var config = defaultConfig();
+
+runtime.config = config;
+
+function normalizeConfig(raw) {
+  var base = defaultConfig();
+  if (!raw || typeof raw !== "object") return base;
+  var out = base;
+  if (typeof raw.code === "string") out.code = raw.code;
+  if (raw.palette && typeof raw.palette === "object") out.palette = normalizePalette(raw.palette);
+  if (typeof raw.enabled === "boolean") out.enabled = raw.enabled;
+  if (typeof raw.showFab === "boolean") out.showFab = raw.showFab;
+  if (typeof raw.preset === "string" && raw.preset) out.preset = raw.preset;
+  if (typeof raw.updatedAt === "number") out.updatedAt = raw.updatedAt;
+  return out;
+}
+
+function applyConfigObject(next) {
+  var clean = normalizeConfig(next);
+  config.version = 1;
+  config.code = clean.code;
+  config.palette = clean.palette;
+  config.enabled = clean.enabled;
+  config.showFab = clean.showFab;
+  config.preset = clean.preset;
+  config.updatedAt = clean.updatedAt;
+  return config;
+}
+
+function loadConfig() {
+  return storageGet(CONFIG_KEY).then(function (raw) {
+    if (raw) {
+      try {
+        var parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          applyConfigObject(parsed);
+          pushLog("Loaded saved Prism config");
+          return config;
+        }
+      } catch (e) {
+        pushLog("Saved config was corrupt; using defaults", "error");
+      }
+    }
+    return config;
+  }).catch(function () {
+    return config;
+  });
+}
+
+function saveConfig() {
+  config.updatedAt = Date.now();
+  var payload = {
+    version: 1,
+    code: config.code,
+    palette: config.palette,
+    enabled: config.enabled,
+    showFab: config.showFab,
+    preset: config.preset,
+    updatedAt: config.updatedAt
+  };
+  return storageSet(CONFIG_KEY, JSON.stringify(payload)).then(function (ok) {
+    if (!ok) pushLog("Could not persist config (storage unavailable)", "warn");
+    return ok;
+  });
+}
+
+function loadCachedIds() {
+  return storageGet(IDS_KEY).then(function (raw) {
+    if (!raw) return [];
+    try {
+      var parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.ids)) {
+        var out = [];
+        for (var i = 0; i < parsed.ids.length && out.length < 200; i++) {
+          var n = parsed.ids[i];
+          if (typeof n === "number" && isFinite(n) && n >= 0) out.push(n);
+        }
+        state.cachedIds = out;
+        return out;
+      }
+    } catch (e) {}
+    return [];
+  }).catch(function () {
+    return [];
+  });
+}
+
+/* ===== metro.js ===== */
+/* ==========================================================================
+ * Prism 8 — Metro access layer
+ *
+ * Hooks Map.prototype.get to mirror Metro module records, then walks __r(i)
+ * in small time-sliced chunks. This is the same access pattern used by
+ * community 8SPINE runtimes (Parasy8 / SPINE); it only reads module exports.
+ * ========================================================================== */
+
+var mirror = {};
+var spyInstalled = false;
+var SCAN_MAX = 60000;
+
+function getReq() {
+  try {
+    if (typeof g.__r === "function") return g.__r;
+  } catch (e) {}
+  return null;
+}
+
+function scheduleKick() {
+  if (state.shutdown || state.wireQueued) return;
+  state.wireQueued = true;
+  schedule(function () {
+    state.wireQueued = false;
+    wire();
+  }, 35);
+}
+
+function recordModule(k, r) {
+  if (!r || typeof r !== "object") return;
+  var pm = r.publicModule;
+  if (!pm || typeof pm !== "object") return;
+  if (r.isInitialized === undefined && r.factory === undefined) return;
+  var id = String(k);
+  var rec = mirror[id];
+  if (!rec) {
+    rec = mirror[id] = { id: id };
+    state.idsDirty = true;
+  }
+  rec.raw = pm;
+  if (r.isInitialized !== undefined) rec.initialized = !!r.isInitialized;
+  else rec.initialized = true;
+  if (pm.exports !== undefined) {
+    rec.exports = pm.exports;
+  }
+  try {
+    g.__PRISM8_SPY_LAST__ = id;
+  } catch (e) {}
+}
+
+function installSpy() {
+  if (spyInstalled || typeof Map !== "function" || !Map.prototype || isFn(Map.prototype.get) === false) {
+    return;
+  }
+  spyInstalled = true;
+  var origGet = Map.prototype.get;
+  if (origGet && origGet.__prism8Spy) return;
+  var wrapped = function prism8MapGet(k) {
+    var r = origGet.apply(this, arguments);
+    try {
+      recordModule(k, r);
+      scheduleKick();
+    } catch (e) {}
+    return r;
+  };
+  wrapped.__prism8Spy = true;
+  wrapped.__prism8Orig = origGet;
+  try {
+    Map.prototype.get = wrapped;
+  } catch (e) {
+    spyInstalled = false;
+  }
+}
+
+function eachRecord(cb) {
+  for (var k in mirror) {
+    if (!hasOwn(mirror, k)) continue;
+    var rec = mirror[k];
+    if (rec) {
+      try {
+        cb(rec);
+      } catch (e) {}
+    }
+  }
+}
+
+function mirrorList() {
+  var out = [];
+  eachRecord(function (rec) {
+    if (rec.exports !== undefined) out.push(rec);
+  });
+  return out;
+}
+
+function mirrorCount() {
+  var n = 0;
+  for (var k in mirror) if (hasOwn(mirror, k)) n++;
+  return n;
+}
+
+function captureReq(id, ex) {
+  var key = String(id);
+  var rec = mirror[key];
+  if (!rec) {
+    rec = mirror[key] = { id: key };
+    state.idsDirty = true;
+  }
+  rec.initialized = true;
+  if (ex !== undefined) rec.exports = ex;
+  return rec;
+}
+
+/* --------------------------------------------------------------------------
+ * Cached module ID persistence
+ * -------------------------------------------------------------------------- */
+
+function interestingId(rec) {
+  if (!rec || rec.id === undefined) return false;
+  var id = parseInt(rec.id, 10);
+  if (!isFinite(id) || id < 0 || id > SCAN_MAX) return false;
+  var ex = rec.exports;
+  if (!ex) return false;
+  if (typeof ex === "function") {
+    return ex.name === "SettingsPage" || ex.displayName === "SettingsPage";
+  }
+  if (typeof ex !== "object") return false;
+  try {
+    if (typeof ex.createElement === "function" && typeof ex.useState === "function") return true;
+    if ((typeof ex.jsx === "function" || typeof ex.jsxDEV === "function") && typeof ex.createElement !== "function") return true;
+    if (ex.View !== undefined && ex.Text !== undefined) return true;
+    var d = ex.default;
+    if (d) {
+      if (typeof d === "function" && (d.name === "SettingsPage" || d.displayName === "SettingsPage")) return true;
+      if (typeof d === "object" && typeof d.createElement === "function" && typeof d.useState === "function") return true;
+      if (typeof d === "object" && (typeof d.jsx === "function" || typeof d.jsxDEV === "function") && typeof d.createElement !== "function") return true;
+    }
+    if (looksLikeTheme(ex) || looksLikeTheme(ex.dark) || looksLikeTheme(ex.light) || looksLikeTheme(ex.defaultTheme)) return true;
+  } catch (e) {}
+  return false;
+}
+
+function collectInterestingIds() {
+  var seen = {};
+  var out = [];
+  eachRecord(function (rec) {
+    if (!interestingId(rec)) return;
+    var id = parseInt(rec.id, 10);
+    if (seen[id]) return;
+    seen[id] = true;
+    out.push(id);
+  });
+  return out;
+}
+
+function saveIdsNow() {
+  if (state.shutdown) return;
+  var ids = collectInterestingIds();
+  if (!ids.length) return;
+  state.idsDirty = false;
+  storageSet(IDS_KEY, JSON.stringify({ at: Date.now(), ids: ids }));
+}
+
+function scheduleSaveIds() {
+  if (state.shutdown || state.idsSaveQueued) return;
+  state.idsSaveQueued = true;
+  schedule(function () {
+    state.idsSaveQueued = false;
+    saveIdsNow();
+    if (state.idsDirty) scheduleSaveIds();
+  }, 1100);
+}
+
+/* --------------------------------------------------------------------------
+ * Require-ID scan
+ * -------------------------------------------------------------------------- */
+
+function startScan() {
+  if (state.scanStarted || state.shutdown) return;
+  var req = getReq();
+  if (!req) return;
+
+  state.scanStarted = true;
+  state.scanReq = req;
+  var startedAt = Date.now();
+  var tried = 0;
+  var missed = 0;
+  var foundAny = false;
+  var cachedTried = 0;
+
+  // First, re-require previously known IDs (fast path after first launch).
+  for (var c = 0; c < state.cachedIds.length; c++) {
+    try {
+      var cex = req(state.cachedIds[c]);
+      captureReq(state.cachedIds[c], cex);
+      cachedTried++;
+    } catch (e0) {}
+  }
+  if (cachedTried > 0) foundAny = true;
+
+  wire();
+
+  function finish() {
+    if (state.scanDone) return;
+    state.scanDone = true;
+    state.scanReq = null;
+    state.scanned = tried;
+    try {
+      wire(true);
+    } catch (e1) {}
+    scheduleSaveIds();
+    log("scan finished: " + tried + " ids, " + state.scanned + " tried, mirror=" + mirrorCount());
+  }
+
+  function step() {
+    if (state.shutdown || state.scanDone) return;
+    var reqNow = getReq();
+    if (!reqNow) return finish();
+    var budget = Date.now() + 12;
+    var missLimit = foundAny ? 500 : 2500;
+    while (tried < SCAN_MAX) {
+      var ex;
+      try {
+        ex = reqNow(tried);
+      } catch (e) {
+        missed++;
+        tried++;
+        if (missed > missLimit) return finish();
+        if (Date.now() > budget) break;
+        continue;
+      }
+      missed = 0;
+      foundAny = true;
+      captureReq(tried, ex);
+      tried++;
+      if (Date.now() > budget) break;
+    }
+    state.scanned = tried;
+    wire();
+    var elapsed = Date.now() - startedAt;
+    if (tried >= SCAN_MAX || elapsed > 9000) return finish();
+    // Once the runtime is wired we only keep scanning long enough to harvest
+    // theme objects and nearby modules.
+    if (state.ready && elapsed > 2200 && tried > 2500) return finish();
+    schedule(step, 5);
+  }
+
+  step();
+}
+
+/* ===== theme-engine.js ===== */
+/* ==========================================================================
+ * Prism 8 — theme engine
+ *
+ * 1. Discovers the app's theme objects and maps their color tokens.
+ * 2. Remaps theme props / inline colors before elements reach React Native.
+ * 3. Applies user rules and onElement() hooks from the code studio.
+ * ========================================================================== */
+
+var TOKEN_ALIASES = {
+  background: "background", bg: "background", screen: "background", backgroundPrimary: "background",
+  card: "card", cardBackground: "card", surface: "card", surfacePrimary: "card",
+  cardAlt: "cardAlt", cardSecondary: "cardAlt", elevated: "cardAlt", surfaceSecondary: "cardAlt",
+  inputBackground: "cardAlt", inputBg: "cardAlt", fieldBackground: "cardAlt",
+  headerBackground: "card", tabBarBackground: "card",
+  primaryText: "text", text: "text", primary: "text", foreground: "text",
+  secondaryText: "muted", mutedText: "muted", muted: "muted", subtext: "muted", placeholder: "muted",
+  icon: "muted", iconColor: "muted",
+  accent: "accent", accentColor: "accent", tint: "accent",
+  accentText: "accentText", onAccent: "accentText", onPrimary: "accentText",
+  border: "border", borderColor: "border", divider: "border", separator: "border",
+  inputBorder: "border", inputBorderColor: "border",
+  danger: "danger", error: "danger", destructive: "danger",
+  success: "success", warning: "warning", warn: "warning"
+};
+
+var tokenByColor = {};
+var themeSeen = (typeof WeakSet === "function") ? new WeakSet() : null;
+var themeSeenList = [];
+var activeThemeSeen = null;
+var activeTokenMap = null;
+var themeMapCache = (typeof WeakMap === "function") ? new WeakMap() : null;
+
+var COLOR_PROP_KEYS = {
+  color: 1, tintColor: 1, placeholderTextColor: 1, selectionColor: 1, underlayColor: 1,
+  backgroundColor: 1, borderColor: 1, activeTintColor: 1, inactiveTintColor: 1
+};
+
+var STYLE_PROP_KEYS = {
+  style: 1, contentContainerStyle: 1, columnWrapperStyle: 1
+};
+
+function normColor(v) {
+  return String(v).trim().toLowerCase();
+}
+
+function countKeys(o) {
+  var n = 0;
+  for (var k in o) if (hasOwn(o, k)) n++;
+  return n;
+}
+
+/* --------------------------------------------------------------------------
+ * Theme registration & discovery
+ * -------------------------------------------------------------------------- */
+
+function themeIsSeen(t) {
+  if (themeSeen) return themeSeen.has(t);
+  return themeSeenList.indexOf(t) !== -1;
+}
+
+function markThemeSeen(t) {
+  if (themeSeen) themeSeen.add(t);
+  else themeSeenList.push(t);
+}
+
+/* Per-theme color -> token maps. A global color map is ambiguous once both a
+ * light and a dark theme are known (e.g. #000000 is dark background but light
+ * text), so remapping uses the map of whichever theme is active and falls back
+ * to the merged global map when no theme object is available. */
+function computeTokenMap(t) {
+  var map = {};
+  for (var key in TOKEN_ALIASES) {
+    if (!hasOwn(TOKEN_ALIASES, key)) continue;
+    var v;
+    try { v = t[key]; } catch (e) { continue; }
+    if (typeof v !== "string" || !isColorLike(v)) continue;
+    var nc = normColor(v);
+    if (!hasOwn(map, nc)) map[nc] = TOKEN_ALIASES[key];
+  }
+  return map;
+}
+
+function tokenMapForTheme(t) {
+  if (!isObj(t) || Array.isArray(t)) return null;
+  if (!themeMapCache) return computeTokenMap(t);
+  var m = themeMapCache.get(t);
+  if (!m) {
+    m = computeTokenMap(t);
+    themeMapCache.set(t, m);
+  }
+  return m;
+}
+
+function currentTokenMap() {
+  return activeTokenMap || tokenByColor;
+}
+
+function mergeTokenMap(map, override) {
+  var changed = false;
+  for (var nc in map) {
+    if (!hasOwn(map, nc)) continue;
+    if (override || !hasOwn(tokenByColor, nc)) {
+      if (tokenByColor[nc] !== map[nc]) {
+        tokenByColor[nc] = map[nc];
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+function registerTheme(t, active) {
+  if (!isObj(t) || Array.isArray(t)) return false;
+  var seen = themeIsSeen(t);
+  if (active) {
+    if (activeThemeSeen === t) return false;
+  } else if (seen) {
+    return false;
+  }
+  if (!seen) markThemeSeen(t);
+  var map = tokenMapForTheme(t) || {};
+  var changed;
+  if (active) {
+    activeThemeSeen = t;
+    activeTokenMap = map;
+    changed = mergeTokenMap(map, true);
+  } else {
+    // Only the very first harvested theme seeds the fallback map; later
+    // themes may add colors the app uses, but never overwrite existing tokens.
+    changed = mergeTokenMap(map, countKeys(tokenByColor) === 0);
+  }
+  if (changed || state.themeTokens !== countKeys(tokenByColor)) {
+    state.themeTokens = countKeys(tokenByColor);
+    if (changed) state.idsDirty = true;
+  }
+  return changed;
+}
+
+function looksLikeTheme(o) {
+  if (!o || typeof o !== "object" || Array.isArray(o)) return false;
+  try {
+    var bg = o.background;
+    var tx = o.primaryText || o.text || o.foreground;
+    var cd = o.card || o.secondaryText || o.surface;
+    return typeof bg === "string" && isColorLike(bg) &&
+      typeof tx === "string" && isColorLike(tx) &&
+      (cd === undefined || (typeof cd === "string" && isColorLike(cd)));
+  } catch (e) {
+    return false;
+  }
+}
+
+var harvested = {};
+
+function checkThemeHolder(v, depth) {
+  if (!isObj(v) || depth > 1) return;
+  try {
+    if (Array.isArray(v)) {
+      for (var a = 0; a < v.length && a < 10; a++) checkThemeHolder(v[a], depth + 1);
+      return;
+    }
+    if (looksLikeTheme(v)) {
+      registerTheme(v, false);
+      return;
+    }
+    // Dark themes are registered first so the global fallback map is
+    // background-first (#000000 -> background, #FFFFFF -> text).
+    var keys = ["theme", "themes", "colors", "palette", "dark", "darkTheme", "defaultTheme", "appTheme", "light", "lightTheme"];
+    for (var i = 0; i < keys.length; i++) {
+      var x;
+      try { x = v[keys[i]]; } catch (e) { continue; }
+      if (!isObj(x)) continue;
+      if (Array.isArray(x)) {
+        for (var j = 0; j < x.length && j < 10; j++) {
+          if (looksLikeTheme(x[j])) registerTheme(x[j], false);
+        }
+      } else if (looksLikeTheme(x)) {
+        registerTheme(x, false);
+      } else if (depth < 1) {
+        checkThemeHolder(x, depth + 1);
+      }
+    }
+  } catch (e2) {}
+}
+
+function harvestThemes() {
+  eachRecord(function (rec) {
+    var prev = harvested[rec.id];
+    if (prev && prev.e === rec.exports) return;
+    harvested[rec.id] = { e: rec.exports };
+    try {
+      checkThemeHolder(rec.exports, 0);
+      if (rec.exports && typeof rec.exports === "object" && rec.exports.default) {
+        checkThemeHolder(rec.exports.default, 0);
+      }
+    } catch (e) {}
+  });
+}
+
+/* --------------------------------------------------------------------------
+ * Color & style remapping
+ * -------------------------------------------------------------------------- */
+
+function getActiveTheme() {
+  if (state.activeEnv && state.activeEnv.theme) return state.activeEnv.theme;
+  return normalizePalette(config.palette);
+}
+
+function uiPalette() {
+  return normalizePalette(config.enabled ? getActiveTheme() : config.palette);
+}
+
+function remapColor(value, live, map) {
+  if (typeof value !== "string") return value;
+  var m = map || currentTokenMap();
+  var tok = m[normColor(value)];
+  if (!tok) return value;
+  var nv = live[tok];
+  return (typeof nv === "string" && nv) ? nv : value;
+}
+
+function remapThemeObject(t, live) {
+  if (!t || typeof t !== "object" || Array.isArray(t)) return t;
+  var out = null;
+  for (var key in TOKEN_ALIASES) {
+    if (!hasOwn(TOKEN_ALIASES, key)) continue;
+    var v;
+    try { v = t[key]; } catch (e) { continue; }
+    if (typeof v !== "string" || !isColorLike(v)) continue;
+    var tok = TOKEN_ALIASES[key];
+    var nv = live[tok];
+    if (typeof nv === "string" && nv && nv !== v) {
+      if (!out) out = shallowCopy(t);
+      out[key] = nv;
+    }
+  }
+  return out || t;
+}
+
+function styleFlatten(style) {
+  if (style === null || style === undefined) return style;
+  var RN = state.RN;
+  if (RN && RN.StyleSheet && typeof RN.StyleSheet.flatten === "function") {
+    try {
+      var f = RN.StyleSheet.flatten(style);
+      if (f !== undefined) return f;
+    } catch (e) {}
+  }
+  if (Array.isArray(style)) {
+    var out = {};
+    for (var i = 0; i < style.length; i++) {
+      var part = styleFlatten(style[i]);
+      if (part && typeof part === "object") {
+        for (var k in part) if (hasOwn(part, k)) out[k] = part[k];
+      }
+    }
+    return out;
+  }
+  return style;
+}
+
+function isColorStyleKey(k) {
+  return k === "color" || /Color$/.test(k);
+}
+
+function isRadiusStyleKey(k) {
+  return k === "borderRadius" || /^border(TopLeft|TopRight|BottomLeft|BottomRight|TopStart|TopEnd|BottomStart|BottomEnd|Top|Bottom|Start|End|Left|Right)?Radius$/.test(k);
+}
+
+function round2(n) {
+  return Math.round(n * 100) / 100;
+}
+
+function remapStyle(style, live, map) {
+  if (style === null || style === undefined) return style;
+  var m = map || currentTokenMap();
+  var hasColors = countKeys(m) > 0;
+  var fs = live.fontScale === 1 ? 1 : live.fontScale;
+  var rs = live.radiusScale === 1 ? 1 : live.radiusScale;
+  if (!hasColors && fs === 1 && rs === 1) return style;
+  var flat = styleFlatten(style);
+  if (!flat || typeof flat !== "object") return style;
+  var out = null;
+  for (var k in flat) {
+    if (!hasOwn(flat, k)) continue;
+    var v = flat[k];
+    var nv = v;
+    if (typeof v === "string" && hasColors && isColorStyleKey(k)) {
+      nv = remapColor(v, live, m);
+    } else if (typeof v === "number") {
+      if (fs !== 1 && (k === "fontSize" || k === "lineHeight") && v > 0) {
+        nv = round2(v * fs);
+      } else if (rs !== 1 && isRadiusStyleKey(k) && v > 0) {
+        nv = round2(v * rs);
+      }
+    }
+    if (nv !== v) {
+      if (!out) out = shallowCopy(flat);
+      out[k] = nv;
+    }
+  }
+  return out || style;
+}
+
+function remapParamsTheme(params, live) {
+  if (!params || typeof params !== "object" || !params.theme || typeof params.theme !== "object") return params;
+  var mt = remapThemeObject(params.theme, live);
+  if (mt === params.theme) return params;
+  var np = shallowCopy(params);
+  np.theme = mt;
+  return np;
+}
+
+/* --------------------------------------------------------------------------
+ * Text helpers and type names
+ * -------------------------------------------------------------------------- */
+
+function rnHostName(type) {
+  if (/^RCT/.test(type)) {
+    var n = type.slice(3);
+    if (n === "ModalHostView") return "Modal";
+    return n;
+  }
+  return type;
+}
+
+function componentName(type) {
+  var depth = 0;
+  while (type && depth < 6) {
+    depth++;
+    if (typeof type === "string") return rnHostName(type);
+    if (typeof type === "function") return type.displayName || type.name || "";
+    if (typeof type === "object") {
+      try {
+        if (type.displayName) return String(type.displayName);
+        if (typeof type.name === "string" && type.name) return type.name;
+        if (type.render) { type = type.render; continue; }
+        if (type.type) { type = type.type; continue; }
+      } catch (e) {
+        return "";
+      }
+    }
+    return "";
+  }
+  return "";
+}
+
+function collectText(node, out, depth) {
+  if (node === null || node === undefined || typeof node === "boolean" || depth > 4) return;
+  if (typeof node === "string") {
+    if (out.length < 80) out.push(node);
+    return;
+  }
+  if (typeof node === "number") {
+    if (out.length < 80) out.push(String(node));
+    return;
+  }
+  if (Array.isArray(node)) {
+    for (var i = 0; i < node.length; i++) collectText(node[i], out, depth + 1);
+  }
+}
+
+function getText(children) {
+  var out = [];
+  collectText(children, out, 0);
+  return out.join("").slice(0, 1500);
+}
+
+function testRegex(re, str) {
+  if (typeof str !== "string") return false;
+  try {
+    re.lastIndex = 0;
+    var ok = re.test(str);
+    re.lastIndex = 0;
+    return ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+function replaceOneString(str, from, to) {
+  if (isRegExp(from)) return str.replace(from, to);
+  if (typeof from === "string") {
+    if (from === "") return str;
+    var rep = typeof to === "function" ? String(to(from)) : String(to);
+    return str.split(from).join(rep);
+  }
+  return str;
+}
+
+function replaceInChildren(children, from, to) {
+  if (typeof children === "string") return replaceOneString(children, from, to);
+  if (typeof children === "number") {
+    var s = String(children);
+    var r = replaceOneString(s, from, to);
+    return r === s ? children : r;
+  }
+  if (Array.isArray(children)) {
+    var changed = false;
+    var out = [];
+    for (var i = 0; i < children.length; i++) {
+      var next = replaceInChildren(children[i], from, to);
+      if (next !== children[i]) changed = true;
+      out.push(next);
+    }
+    return changed ? out : children;
+  }
+  return children;
+}
+
+/* --------------------------------------------------------------------------
+ * Rule matching
+ * -------------------------------------------------------------------------- */
+
+function normTypeName(s) {
+  return String(s || "").replace(/^rct/, "").toLowerCase();
+}
+
+function matchesTypeSpec(ctx, spec) {
+  if (isRegExp(spec)) {
+    return testRegex(spec, ctx.typeName || "") || (typeof ctx.type === "string" && testRegex(spec, ctx.type));
+  }
+  if (Array.isArray(spec)) {
+    for (var i = 0; i < spec.length; i++) if (matchesTypeSpec(ctx, spec[i])) return true;
+    return false;
+  }
+  if (typeof spec === "function") {
+    if (ctx.type === spec) return true;
+    var n = componentName(spec);
+    return !!n && n.toLowerCase() === String(ctx.typeName || "").toLowerCase();
+  }
+  if (typeof spec === "string") {
+    if (!ctx.typeName) return false;
+    return normTypeName(ctx.typeName) === normTypeName(spec);
+  }
+  if (spec && typeof spec === "object") {
+    if (ctx.type === spec) return true;
+    var sn = componentName(spec);
+    return !!sn && sn.toLowerCase() === String(ctx.typeName || "").toLowerCase();
+  }
+  return false;
+}
+
+function matchesTextPattern(text, pattern, ctx) {
+  if (isRegExp(pattern)) return testRegex(pattern, text);
+  if (Array.isArray(pattern)) {
+    for (var i = 0; i < pattern.length; i++) if (matchesTextPattern(text, pattern[i], ctx)) return true;
+    return false;
+  }
+  if (typeof pattern === "function") {
+    try { return !!pattern(text, ctx); } catch (e) { return false; }
+  }
+  if (typeof pattern === "string") return String(text || "").trim() === pattern.trim();
+  return true;
+}
+
+function matchesScalar(actual, expected, ctx) {
+  if (isRegExp(expected)) return testRegex(expected, actual);
+  if (Array.isArray(expected)) {
+    for (var i = 0; i < expected.length; i++) if (matchesScalar(actual, expected[i], ctx)) return true;
+    return false;
+  }
+  if (typeof expected === "function") {
+    try { return !!expected(actual, ctx); } catch (e) { return false; }
+  }
+  return actual === expected;
+}
+
+function matchesPropsSpec(ctx, spec) {
+  if (typeof spec === "function") {
+    try { return !!spec(ctx.props, ctx); } catch (e) { return false; }
+  }
+  if (!spec || typeof spec !== "object") return false;
+  for (var k in spec) {
+    if (!hasOwn(spec, k)) continue;
+    var actual;
+    try { actual = ctx.props[k]; } catch (e2) { return false; }
+    var expected = spec[k];
+    if (isRegExp(expected)) {
+      if (!testRegex(expected, actual)) return false;
+    } else if (Array.isArray(expected)) {
+      var hit = false;
+      for (var i = 0; i < expected.length; i++) {
+        if (actual === expected[i] || (isRegExp(expected[i]) && testRegex(expected[i], actual))) { hit = true; break; }
+      }
+      if (!hit) return false;
+    } else if (typeof expected === "function") {
+      try { if (!expected(actual, ctx)) return false; } catch (e3) { return false; }
+    } else if (actual !== expected) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchesStyleSpec(ctx, spec) {
+  if (typeof spec === "function") {
+    try { return !!spec(ctx.style, ctx); } catch (e) { return false; }
+  }
+  if (!spec || typeof spec !== "object") return false;
+  var flat = ctx.style || {};
+  for (var k in spec) {
+    if (!hasOwn(spec, k)) continue;
+    var expected = spec[k];
+    var actual = flat[k];
+    if (isRegExp(expected)) {
+      if (!testRegex(expected, actual)) return false;
+    } else if (typeof expected === "string" && typeof actual === "string") {
+      if (expected.toLowerCase() !== actual.toLowerCase()) return false;
+    } else if (expected !== actual) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchSpec(spec, ctx) {
+  if (!spec) return true;
+  if (typeof spec === "function") {
+    try { return !!spec(ctx); } catch (e) { return false; }
+  }
+  if (typeof spec !== "object") return true;
+  if (spec.not && matchSpec(spec.not, ctx)) return false;
+  if (hasOwn(spec, "type") && !matchesTypeSpec(ctx, spec.type)) return false;
+  if (hasOwn(spec, "text") && !matchesTextPattern(ctx.text, spec.text, ctx)) return false;
+  if (hasOwn(spec, "testID") && !matchesScalar(ctx.props.testID, spec.testID, ctx)) return false;
+  if (hasOwn(spec, "placeholder") && !matchesScalar(ctx.props.placeholder, spec.placeholder, ctx)) return false;
+  if (hasOwn(spec, "accessibilityLabel") && !matchesScalar(ctx.props.accessibilityLabel, spec.accessibilityLabel, ctx)) return false;
+  if (hasOwn(spec, "role")) {
+    var role = ctx.props.role !== undefined ? ctx.props.role : ctx.props.accessibilityRole;
+    if (!matchesScalar(role, spec.role, ctx)) return false;
+  }
+  if (hasOwn(spec, "props") && !matchesPropsSpec(ctx, spec.props)) return false;
+  if (hasOwn(spec, "style") && !matchesStyleSpec(ctx, spec.style)) return false;
+  if (hasOwn(spec, "any")) {
+    if (typeof spec.any === "function") {
+      try { if (!spec.any(ctx)) return false; } catch (e2) { return false; }
+    }
+  }
+  return true;
+}
+
+function refreshCtx(ctx, live) {
+  if (!ctx.props || typeof ctx.props !== "object") ctx.props = {};
+  ctx.typeName = componentName(ctx.type);
+  ctx.text = getText(ctx.props.children);
+  var flat = ctx.props.style !== null && ctx.props.style !== undefined ? styleFlatten(ctx.props.style) : {};
+  ctx.style = (flat && typeof flat === "object") ? flat : {};
+  ctx.theme = live;
+}
+
+function makeCtx(type, props, live) {
+  var ctx = { type: type, typeName: "", props: props || {}, style: {}, text: "", theme: live };
+  refreshCtx(ctx, live);
+  return ctx;
+}
+
+function applyRule(rule, ctx, live) {
+  if (!rule || typeof rule !== "object") return;
+  if (!matchSpec(rule.match, ctx)) return;
+  var ov = rule.style;
+  if (typeof ov === "function") {
+    try { ov = ov(ctx); } catch (e) {
+      pushLog("rule style() error: " + errMsg(e), "error");
+      ov = null;
+    }
+  }
+  if (ov && typeof ov === "object") {
+    var cur = ctx.props.style;
+    ctx.props.style = rule.replaceStyle ? ov : (cur === null || cur === undefined ? ov : [cur, ov]);
+  }
+  var pv = rule.props;
+  if (typeof pv === "function") {
+    try { pv = pv(ctx); } catch (e2) {
+      pushLog("rule props() error: " + errMsg(e2), "error");
+      pv = null;
+    }
+  }
+  if (pv && typeof pv === "object") {
+    for (var k in pv) {
+      if (hasOwn(pv, k) && k !== "style" && pv[k] !== undefined) ctx.props[k] = pv[k];
+    }
+  }
+  refreshCtx(ctx, live);
+}
+
+function runTransformer(fn, ctx, live) {
+  var res;
+  try {
+    res = fn(ctx, makeSnippetApi());
+  } catch (e) {
+    pushLog("onElement error: " + errMsg(e), "error");
+    return;
+  }
+  if (res && typeof res === "object") {
+    if (res.props && (res.type !== undefined || res.typeName !== undefined)) {
+      if (res.type !== undefined) ctx.type = res.type;
+      ctx.props = res.props;
+      refreshCtx(ctx, live);
+    } else if (res !== ctx.props) {
+      ctx.props = res;
+      refreshCtx(ctx, live);
+    }
+  }
+}
+
+function decorate(type, props) {
+  var newType = mapType(type);
+  if (!config.enabled) return { type: newType, props: props };
+
+  var live = getActiveTheme();
+  var p0 = (props && typeof props === "object") ? props : null;
+  var out = p0 ? shallowCopy(p0) : {};
+  var k;
+
+  if (p0) {
+    // If the element carries a theme (screen props, route params or a direct
+    // theme prop), track it as the active theme for accurate color mapping.
+    var cands = [
+      p0.theme,
+      (p0.route && p0.route.params) ? p0.route.params.theme : null,
+      p0.params ? p0.params.theme : null
+    ];
+    for (var ci = 0; ci < cands.length; ci++) {
+      var cand = cands[ci];
+      if (!cand || typeof cand !== "object" || Array.isArray(cand)) continue;
+      if (looksLikeTheme(cand)) registerTheme(cand, true);
+      else checkThemeHolder(cand, 0);
+    }
+    var tmap = currentTokenMap();
+    if (p0.theme && typeof p0.theme === "object") {
+      var mappedTheme = remapThemeObject(p0.theme, live);
+      if (mappedTheme !== p0.theme) out.theme = mappedTheme;
+    }
+    if (p0.route && typeof p0.route === "object" && p0.route.params) {
+      var nr = remapParamsTheme(p0.route.params, live);
+      if (nr !== p0.route.params) out.route = assign({}, p0.route, { params: nr });
+    }
+    if (p0.params && typeof p0.params === "object" && p0.params.theme) {
+      var np = remapParamsTheme(p0.params, live);
+      if (np !== p0.params) out.params = np;
+    }
+    for (k in COLOR_PROP_KEYS) {
+      if (hasOwn(COLOR_PROP_KEYS, k) && hasOwn(p0, k) && typeof p0[k] === "string") {
+        var cv = remapColor(p0[k], live, tmap);
+        if (cv !== p0[k]) out[k] = cv;
+      }
+    }
+    for (k in STYLE_PROP_KEYS) {
+      if (hasOwn(STYLE_PROP_KEYS, k) && hasOwn(p0, k) && p0[k] !== null && p0[k] !== undefined) {
+        var ms = remapStyle(p0[k], live, tmap);
+        if (ms !== p0[k]) out[k] = ms;
+      }
+    }
+  }
+
+  var ctx = makeCtx(newType, out, live);
+  var env = state.activeEnv;
+  if (env) {
+    var i;
+    for (i = 0; i < env.rules.length; i++) applyRule(env.rules[i], ctx, live);
+    for (i = 0; i < env.transformers.length; i++) runTransformer(env.transformers[i], ctx, live);
+  }
+  return { type: ctx.type, props: ctx.props };
+}
+
+function decorateCreate(type, config, args) {
+  var p = {};
+  if (config && typeof config === "object") {
+    for (var k in config) if (hasOwn(config, k)) p[k] = config[k];
+  }
+  if (args && args.length) p.children = args.length === 1 ? args[0] : args;
+  var res = decorate(type, p);
+  return { type: res.type, props: res.props };
+}
+
+/* --------------------------------------------------------------------------
+ * Code studio: snippet compilation and lifecycle
+ * -------------------------------------------------------------------------- */
+
+var currentBuilder = null;
+var SNIPPET_PARAMS = ["theme", "rule", "onElement", "text", "set", "onMount", "onCleanup", "log", "warn", "api", "React", "RN", "Prism"];
+
+function makeSnippetApi() {
+  var env = currentBuilder || state.activeEnv;
+  var api = {
+    version: VERSION,
+    config: config,
+    palette: env ? env.theme : getActiveTheme(),
+    getTheme: getActiveTheme,
+    diagnostics: function () { return diagnostics(); },
+    open: function () { openStudio(); },
+    close: function () { closeStudio(); },
+    apply: function () { return runtime.reapply(); },
+    runtime: runtime
+  };
+  return api;
+}
+
+function makeEnv(palette) {
+  return {
+    gen: ++state.envGen,
+    theme: normalizePalette(palette),
+    rules: [],
+    transformers: [],
+    mounts: [],
+    cleanups: []
+  };
+}
+
+function ensureBaseEnv() {
+  if (!state.activeEnv) state.activeEnv = makeEnv(config.palette);
+  return state.activeEnv;
+}
+
+function disposeEnv(env) {
+  if (!env) return;
+  var list = env.cleanups.slice();
+  env.cleanups = [];
+  env.mounts = [];
+  for (var i = list.length - 1; i >= 0; i--) {
+    try {
+      list[i]();
+    } catch (e) {
+      pushLog("cleanup error: " + errMsg(e), "error");
+    }
+  }
+}
+
+function requireBuilder(where) {
+  if (!currentBuilder) throw new Error(where + "() can only be called while Prism code is running");
+  return currentBuilder;
+}
+
+function addRuleToBuilder(spec) {
+  var env = requireBuilder("rule");
+  if (!spec || typeof spec !== "object") throw new Error("rule() expects an object, e.g. rule({ match: {…}, style: {…} })");
+  env.rules.push(spec);
+}
+
+function addTransformerToBuilder(fn) {
+  var env = requireBuilder("onElement");
+  if (typeof fn !== "function") throw new Error("onElement() expects a function");
+  env.transformers.push(fn);
+}
+
+function addMountToBuilder(fn) {
+  var env = requireBuilder("onMount");
+  if (typeof fn !== "function") throw new Error("onMount() expects a function");
+  env.mounts.push(fn);
+}
+
+function addCleanupToBuilder(fn) {
+  var env = requireBuilder("onCleanup");
+  if (typeof fn !== "function") throw new Error("onCleanup() expects a function");
+  env.cleanups.push(fn);
+}
+
+function addTextTransformer(from, to) {
+  var env = requireBuilder("text");
+  if (!isRegExp(from) && typeof from !== "string") throw new Error("text() expects a string or RegExp as its first argument");
+  env.transformers.push(function (el) {
+    if (!el || !el.props) return;
+    var kids = el.props.children;
+    if (kids === undefined || kids === null) return;
+    var next = replaceInChildren(kids, from, to);
+    if (next !== kids) el.props.children = next;
+  });
+}
+
+function setThemeValue(key, value) {
+  var env = requireBuilder("set");
+  if (PALETTE_KEYS.indexOf(key) === -1) {
+    throw new Error("set(): unknown theme key '" + key + "'. Try one of: " + PALETTE_KEYS.join(", "));
+  }
+  if (COLOR_KEYS.indexOf(key) !== -1) {
+    var c = tidyColorInput(value);
+    if (!isColorLike(c)) throw new Error("set(): '" + key + "' must be a color like #FF2D92");
+    env.theme[key] = c;
+  } else if (key === "fontScale") {
+    env.theme[key] = clampNumber(value, 0.7, 1.6, env.theme[key]);
+  } else {
+    env.theme[key] = clampNumber(value, 0, 3, env.theme[key]);
+  }
+  return env.theme[key];
+}
+
+function runSnippet(code, palette) {
+  if (state.applying) {
+    return { ok: false, error: "apply() is already running" };
+  }
+  state.applying = true;
+  code = code === null || code === undefined ? "" : String(code);
+  var base = normalizePalette(palette);
+  var env = makeEnv(base);
+  var previous = currentBuilder;
+  var error = null;
+
+  if (code.trim()) {
+    currentBuilder = env;
+    try {
+      var fn = new Function(SNIPPET_PARAMS.join(","), code);
+      var api = makeSnippetApi();
+      fn.call(
+        null,
+        env.theme,
+        addRuleToBuilder,
+        addTransformerToBuilder,
+        addTextTransformer,
+        setThemeValue,
+        addMountToBuilder,
+        addCleanupToBuilder,
+        function logFn() { pushLog("code: " + formatArgs(arguments), "info"); },
+        function warnFn() { pushLog("code: " + formatArgs(arguments), "warn"); },
+        api,
+        state.React,
+        state.RN,
+        api
+      );
+    } catch (e) {
+      error = errMsg(e);
+    }
+    currentBuilder = previous;
+  }
+
+  if (error) {
+    state.applying = false;
+    pushLog("Code error: " + error, "error");
+    return { ok: false, error: error };
+  }
+
+  env.theme = sanitizeLiveTheme(env.theme, base);
+  var old = state.activeEnv;
+  disposeEnv(old);
+  state.activeEnv = env;
+  state.applyCount++;
+  state.lastError = null;
+
+  if (env.mounts.length) {
+    var mounts = env.mounts.slice();
+    env.mounts = [];
+    for (var i = 0; i < mounts.length; i++) {
+      try {
+        var cleanup = mounts[i](makeSnippetApi());
+        if (typeof cleanup === "function") env.cleanups.push(cleanup);
+      } catch (e2) {
+        pushLog("onMount error: " + errMsg(e2), "error");
+      }
+    }
+  }
+  state.applying = false;
+  return { ok: true, env: env };
+}
+
+function applyFromStudio(drafts) {
+  drafts = drafts || {};
+  if (typeof drafts.code === "string") config.code = drafts.code;
+  if (drafts.palette && typeof drafts.palette === "object") config.palette = normalizePalette(drafts.palette);
+  if (typeof drafts.enabled === "boolean") config.enabled = drafts.enabled;
+  if (typeof drafts.showFab === "boolean") config.showFab = drafts.showFab;
+  if (typeof drafts.preset === "string" && drafts.preset) config.preset = drafts.preset;
+
+  var res = runSnippet(config.code, config.palette);
+  if (!res.ok) state.lastError = res.error;
+  saveConfig();
+  if (res.ok) {
+    pushLog("Applied theme: " + res.env.rules.length + " rules, " + res.env.transformers.length + " element hooks");
+  } else {
+    pushLog("Apply failed: " + res.error, "error");
+  }
+  return {
+    ok: res.ok,
+    error: res.error || null,
+    rules: res.env ? res.env.rules.length : 0,
+    transformers: res.env ? res.env.transformers.length : 0
+  };
+}
+
+function resetAll() {
+  applyConfigObject(defaultConfig());
+  var res = runSnippet(config.code, config.palette);
+  if (!res.ok) state.lastError = res.error;
+  saveConfig();
+  pushLog("Reset Prism 8 to defaults");
+  return { ok: res.ok, error: res.error || null };
+}
+
+function exportConfig() {
+  return {
+    version: 1,
+    code: config.code,
+    palette: copyPalette(config.palette),
+    enabled: config.enabled,
+    showFab: config.showFab,
+    preset: config.preset
+  };
+}
+
+function importConfig(input) {
+  var raw = input;
+  if (typeof raw === "string") {
+    try { raw = JSON.parse(raw); } catch (e) { return { ok: false, error: "Import is not valid JSON" }; }
+  }
+  if (!raw || typeof raw !== "object") return { ok: false, error: "Import must be a config object" };
+  applyConfigObject(raw);
+  var res = applyFromStudio({});
+  return { ok: res.ok, error: res.error || null };
+}
+
+function diagnostics() {
+  var env = state.activeEnv;
+  return {
+    version: VERSION,
+    moduleId: MODULE_ID,
+    enabled: config.enabled,
+    ready: state.ready,
+    configLoaded: state.configLoaded,
+    scanStarted: state.scanStarted,
+    scanDone: state.scanDone,
+    idsTried: state.scanned,
+    cachedIds: state.cachedIds.length,
+    mirror: mirrorCount(),
+    reactFound: !!state.React,
+    rnFound: !!state.RN,
+    jsxHooks: state.jsxHookCount,
+    createElementHooks: state.createElementHookCount,
+    settingsFound: !!state.WrappedSettings,
+    settingsRenders: state.settingsRenders,
+    rowInjected: state.rowInjected,
+    rowInjectFails: state.rowInjectFails,
+    themeTokens: state.themeTokens || 0,
+    activeRules: env ? env.rules.length : 0,
+    activeTransformers: env ? env.transformers.length : 0,
+    activeTheme: env ? copyPalette(env.theme) : null,
+    applyCount: state.applyCount,
+    lastError: state.lastError,
+    storage: !!findStorage(),
+    preset: config.preset,
+    fab: config.showFab
+  };
+}
+
+/* ===== ui.js ===== */
+/* ==========================================================================
+ * Prism 8 — Studio UI (React Native components, no external icon/font deps)
+ * ========================================================================== */
+
+var studio = {
+  open: false,
+  listeners: []
+};
+
+function setStudioOpen(open) {
+  var next = !!open;
+  if (studio.open === next) return;
+  studio.open = next;
+  var list = studio.listeners.slice();
+  for (var i = 0; i < list.length; i++) {
+    try { list[i](next); } catch (e) {}
+  }
+}
+
+function openStudio() {
+  setStudioOpen(true);
+}
+
+function closeStudio() {
+  setStudioOpen(false);
+}
+
+/* h() uses the original, unpatched React.createElement so Studio UI is never
+ * rewritten by Prism's own element pipeline. */
+function h(type, props) {
+  var ce = state.createElement;
+  if (!ce) return null;
+  var args = [type, props || null];
+  for (var i = 2; i < arguments.length; i++) args.push(arguments[i]);
+  return ce.apply(null, args);
+}
+
+var CHEAT_SHEET = [
+  "theme.accent = \"#00E5FF\"      // any palette color, live",
+  "theme.fontScale = 1.05          // 0.7 – 1.6",
+  "theme.radiusScale = 1.4         // 0 – 3  (0 = square corners)",
+  "",
+  "rule({",
+  "  match: { type: \"Text\", text: /settings/i },",
+  "  style: { color: theme.accent, letterSpacing: 1 },",
+  "  props: { allowFontScaling: false }",
+  "});",
+  "",
+  "onElement(function (el) {",
+  "  // el.typeName, el.type, el.props, el.text, el.style",
+  "  // mutate el.props, or return replacement props",
+  "});",
+  "",
+  "text(\"Old label\", \"New label\");  // string or RegExp",
+  "",
+  "// Match keys (all are ANDed; strings for text/style are exact):",
+  "//   type, text, testID, placeholder, role, accessibilityLabel,",
+  "//   style: { backgroundColor: \"#...\" }, props: { numberOfLines: 1 },",
+  "//   any: function (el) { return true; }, not: { ... }",
+  "// rule.style / rule.props may be functions of el.",
+  "",
+  "// Lifecycle + debugging:",
+  "onMount(function () { /* timers, listeners */ return cleanup; });",
+  "onCleanup(fn);",
+  "log(\"hello\", 123);  warn(\"heads up\");",
+  "api.open();  api.diagnostics();  React;  RN;  Prism.diagnostics();"
+];
+
+var MONO = "monospace";
+
+function monoFont() {
+  try {
+    if (state.RN && state.RN.Platform && state.RN.Platform.OS === "ios") return "Menlo";
+  } catch (e) {}
+  return MONO;
+}
+
+function diagLines() {
+  var d = diagnostics();
+  function yn(v) { return v ? "yes" : "no"; }
+  return [
+    "Prism 8 v" + d.version + "  ·  styling " + (d.enabled ? "ON" : "OFF") + "  ·  ready " + yn(d.ready),
+    "React " + yn(d.reactFound) + "  ·  RN " + yn(d.rnFound) + "  ·  JSX hooks " + d.jsxHooks + "  ·  createElement hooks " + d.createElementHooks,
+    "SettingsPage " + yn(d.settingsFound) + "  ·  renders " + d.settingsRenders + "  ·  row injected " + yn(d.rowInjected) + (d.rowInjectFails ? "  ·  row fails " + d.rowInjectFails : ""),
+    "Metro mirror " + d.mirror + "  ·  ids tried " + d.idsTried + "  ·  scan done " + yn(d.scanDone) + "  ·  cached ids " + d.cachedIds,
+    "Theme tokens " + d.themeTokens + "  ·  rules " + d.activeRules + "  ·  element hooks " + d.activeTransformers + "  ·  applies " + d.applyCount,
+    "Storage " + yn(d.storage) + "  ·  floating button " + yn(d.fab) + "  ·  preset " + d.preset,
+    d.lastError ? "Last error: " + d.lastError : "Last error: none"
+  ];
+}
+
+/* --------------------------------------------------------------------------
+ * StudioHost — floating button + modal mounted beside the Settings page
+ * -------------------------------------------------------------------------- */
+
+function StudioHost() {
+  var R = state.React;
+  var pair = R.useState(studio.open);
+  var open = pair[0];
+  var setOpen = pair[1];
+
+  R.useEffect(function () {
+    function onChange(v) { setOpen(!!v); }
+    studio.listeners.push(onChange);
+    setOpen(studio.open);
+    return function () {
+      var idx = studio.listeners.indexOf(onChange);
+      if (idx !== -1) studio.listeners.splice(idx, 1);
+    };
+  }, []);
+
+  var RN = state.RN;
+  if (!RN) return null;
+  if (open) {
+    return h(StudioModal, { onClose: function () { setStudioOpen(false); } });
+  }
+  if (config.showFab === false) return null;
+
+  var P = uiPalette();
+  return h(
+    RN.View,
+    {
+      pointerEvents: "box-none",
+      style: {
+        position: "absolute", left: 0, right: 0, top: 0, bottom: 0,
+        alignItems: "flex-end", justifyContent: "flex-end",
+        padding: 18, zIndex: 9999
+      }
+    },
+    h(
+      RN.Pressable,
+      {
+        testID: "prism8-fab",
+        onPress: function () { setStudioOpen(true); },
+        accessibilityRole: "button",
+        accessibilityLabel: "Open Prism 8 theme studio",
+        style: {
+          flexDirection: "row", alignItems: "center",
+          paddingHorizontal: 15, paddingVertical: 10, borderRadius: 24,
+          backgroundColor: P.accent,
+          shadowColor: "#000000", shadowOpacity: 0.35, shadowRadius: 10,
+          shadowOffset: { width: 0, height: 4 }, elevation: 10
+        }
+      },
+      h(RN.Text, { style: { color: P.accentText, fontWeight: "800", fontSize: 14, letterSpacing: 0.3 } }, "✦ Prism")
+    )
+  );
+}
+
+/* --------------------------------------------------------------------------
+ * StudioModal — code editor, style controls, presets, logs
+ * -------------------------------------------------------------------------- */
+
+function StudioModal(props) {
+  var R = state.React;
+  var RN = state.RN;
+  var P = uiPalette();
+
+  var codeS = R.useState(config.code || "");
+  var palS = R.useState(normalizePalette(config.palette));
+  var enS = R.useState(config.enabled !== false);
+  var fabS = R.useState(config.showFab !== false);
+  var preS = R.useState(config.preset || "prism-midnight");
+  var tabS = R.useState("code");
+  var msgS = R.useState({ kind: "info", text: "" });
+  var logRevS = R.useState(0);
+
+  if (!RN) return null;
+  var mono = monoFont();
+
+  function setMsg(kind, text) {
+    msgS[1]({ kind: kind, text: text });
+  }
+
+  function refreshDrafts() {
+    codeS[1](config.code || "");
+    palS[1](normalizePalette(config.palette));
+    enS[1](config.enabled !== false);
+    fabS[1](config.showFab !== false);
+    preS[1](config.preset || "prism-midnight");
+  }
+
+  function validateDraftPalette(p) {
+    var i, field, val;
+    for (i = 0; i < COLOR_FIELDS.length; i++) {
+      field = COLOR_FIELDS[i];
+      val = tidyColorInput(String(p[field.key] === undefined ? "" : p[field.key]));
+      if (!isColorLike(val)) return field.label + " must be a color like #FF2D92 (got “" + String(p[field.key]) + "”).";
+    }
+    var fs = parseFloat(p.fontScale);
+    if (!isFinite(fs) || fs < 0.7 || fs > 1.6) return "Font scale must be a number between 0.7 and 1.6.";
+    var rs = parseFloat(p.radiusScale);
+    if (!isFinite(rs) || rs < 0 || rs > 3) return "Corner scale must be a number between 0 and 3.";
+    return null;
+  }
+
+  function applyDrafts() {
+    var draft = assign({}, palS[0]);
+    var problem = validateDraftPalette(draft);
+    if (problem) {
+      setMsg("error", problem);
+      return;
+    }
+    for (var i = 0; i < COLOR_FIELDS.length; i++) {
+      draft[COLOR_FIELDS[i].key] = tidyColorInput(String(draft[COLOR_FIELDS[i].key]));
+    }
+    draft.fontScale = clampNumber(draft.fontScale, 0.7, 1.6, 1);
+    draft.radiusScale = clampNumber(draft.radiusScale, 0, 3, 1);
+    palS[1](normalizePalette(draft));
+
+    var res = runtime.applyFromStudio({
+      code: codeS[0],
+      palette: draft,
+      enabled: enS[0],
+      showFab: fabS[0],
+      preset: preS[0] || "custom"
+    });
+    logRevS[1](logRevS[0] + 1);
+    if (res.ok) {
+      setMsg("ok", "Applied and saved · " + res.rules + " rule(s), " + res.transformers + " element hook(s).");
+    } else {
+      setMsg("error", "Code error (previous theme kept): " + res.error);
+    }
+  }
+
+  function loadPreset(preset) {
+    codeS[1](preset.code);
+    palS[1](normalizePalette(preset.palette));
+    enS[1](true);
+    preS[1](preset.id);
+    tabS[1]("code");
+    setMsg("info", "Loaded “" + preset.name + "” into the editor. Review it, then tap Apply.");
+  }
+
+  function loadStarter() {
+    codeS[1](DEFAULT_CODE);
+    palS[1](normalizePalette(DEFAULT_PALETTE));
+    enS[1](true);
+    preS[1]("prism-midnight");
+    setMsg("info", "Starter code and default palette loaded. Tap Apply to save.");
+  }
+
+  function loadDefaults() {
+    var d = defaultConfig();
+    codeS[1](d.code);
+    palS[1](normalizePalette(d.palette));
+    enS[1](true);
+    fabS[1](true);
+    preS[1](d.preset);
+    tabS[1]("code");
+    setMsg("info", "Defaults loaded into the editor. Tap Apply to save.");
+  }
+
+  function revertDrafts() {
+    refreshDrafts();
+    setMsg("info", "Reverted drafts to the last applied configuration.");
+  }
+
+  function setPaletteField(key, value) {
+    var next = assign({}, palS[0]);
+    next[key] = value;
+    palS[1](next);
+    if (preS[0] !== "custom") preS[1]("custom");
+  }
+
+  function button(label, onPress, opts) {
+    opts = opts || {};
+    var primary = !!opts.primary;
+    var danger = !!opts.danger;
+    var bg = primary ? P.accent : (danger ? P.danger : P.card);
+    var fg = primary ? P.accentText : (danger ? "#FFFFFF" : P.text);
+    var style = {
+      paddingHorizontal: opts.padH || 13,
+      paddingVertical: opts.padV || 10,
+      borderRadius: 12,
+      backgroundColor: bg,
+      borderWidth: 1,
+      borderColor: primary ? P.accent : (danger ? P.danger : P.border),
+      alignItems: "center",
+      justifyContent: "center"
+    };
+    if (opts.flex) style.flex = 1;
+    if (opts.marginRight) style.marginRight = opts.marginRight;
+    if (opts.marginBottom) style.marginBottom = opts.marginBottom;
+    if (opts.fullWidth) style.alignSelf = "stretch";
+    return h(
+      RN.Pressable,
+      {
+        key: opts.key || opts.testID,
+        testID: opts.testID,
+        onPress: onPress,
+        accessibilityRole: "button",
+        accessibilityLabel: opts.a11y || label,
+        style: style
+      },
+      h(RN.Text, { style: { color: fg, fontWeight: "700", fontSize: opts.fontSize || 13, textAlign: "center" } }, label)
+    );
+  }
+
+  function renderToggle(label, hint, value, onPress, testID) {
+    return h(
+      RN.Pressable,
+      {
+        key: testID,
+        testID: testID,
+        onPress: onPress,
+        accessibilityRole: "switch",
+        accessibilityState: { checked: !!value },
+        style: {
+          flexDirection: "row", alignItems: "center",
+          backgroundColor: P.card, borderColor: P.border, borderWidth: 1,
+          borderRadius: 12, padding: 12, marginBottom: 10
+        }
+      },
+      h(
+        RN.View,
+        { key: "copy", style: { flex: 1, paddingRight: 10 } },
+        h(RN.Text, { key: "label", style: { color: P.text, fontSize: 14, fontWeight: "700" } }, label),
+        h(RN.Text, { key: "hint", style: { color: P.muted, fontSize: 11, lineHeight: 15, marginTop: 2 } }, hint)
+      ),
+      h(
+        RN.View,
+        {
+          key: "switch",
+          style: {
+            width: 46, height: 28, borderRadius: 14, padding: 3,
+            backgroundColor: value ? P.accent : P.cardAlt,
+            borderWidth: 1, borderColor: value ? P.accent : P.border,
+            alignItems: value ? "flex-end" : "flex-start", justifyContent: "center"
+          }
+        },
+        h(RN.View, { style: { width: 20, height: 20, borderRadius: 10, backgroundColor: value ? P.accentText : P.muted } })
+      )
+    );
+  }
+
+  /* ---------------------------- Code tab ---------------------------- */
+
+  function renderCodeTab() {
+    return h(
+      RN.View,
+      { style: { flex: 1, padding: 12 } },
+      h(
+        RN.Text,
+        { key: "intro", style: { color: P.muted, fontSize: 11, lineHeight: 16, marginBottom: 8 } },
+        "Code runs on Apply. Mutate theme, add rule({…}), hook with onElement(fn), replace text with text(from, to). Presets → API cheat sheet."
+      ),
+      h(RN.TextInput, {
+        key: "editor",
+        testID: "prism8-code-input",
+        style: {
+          flex: 1, backgroundColor: P.card, color: P.text,
+          borderColor: P.border, borderWidth: 1, borderRadius: 12,
+          padding: 12, fontSize: 13, lineHeight: 19,
+          fontFamily: mono, textAlignVertical: "top"
+        },
+        value: codeS[0],
+        onChangeText: function (t) {
+          codeS[1](t);
+          if (preS[0] !== "custom") preS[1]("custom");
+        },
+        multiline: true,
+        autoCapitalize: "none",
+        autoCorrect: false,
+        spellCheck: false,
+        smartQuotes: false,
+        smartDashes: false,
+        keyboardAppearance: "dark",
+        placeholder: "// Write Prism code here…",
+        placeholderTextColor: P.muted,
+        selectionColor: P.accent,
+        scrollEnabled: true
+      }),
+      h(
+        RN.View,
+        { key: "actions", style: { flexDirection: "row", marginTop: 10 } },
+        button("Apply", applyDrafts, { key: "apply", primary: true, flex: true, marginRight: 8, testID: "prism8-apply-bottom" }),
+        button("Starter", loadStarter, { key: "starter", marginRight: 8, testID: "prism8-starter" }),
+        button("Revert", revertDrafts, { key: "revert", testID: "prism8-revert" })
+      )
+    );
+  }
+
+  /* ---------------------------- Style tab ---------------------------- */
+
+  function renderStyleTab() {
+    var pal = palS[0];
+    var children = [];
+    children.push(renderToggle(
+      "Enable Prism styling",
+      "Master switch. Off = the app renders with its original colors and no rules.",
+      enS[0],
+      function () { enS[1](!enS[0]); },
+      "prism8-toggle-enabled"
+    ));
+    children.push(renderToggle(
+      "Show floating Prism button",
+      "A small pill on the Settings screen. The Prism row stays either way.",
+      fabS[0],
+      function () { fabS[1](!fabS[0]); },
+      "prism8-toggle-fab"
+    ));
+    children.push(h(RN.Text, { key: "color-title", style: { color: P.text, fontSize: 14, fontWeight: "800", marginTop: 10, marginBottom: 4 } }, "Palette"));
+    children.push(h(RN.Text, { key: "color-sub", style: { color: P.muted, fontSize: 11, lineHeight: 16, marginBottom: 12 } }, "Colors the app's theme tokens are remapped to. Edit the code for anything beyond this."));
+
+    for (var i = 0; i < COLOR_FIELDS.length; i++) {
+      (function (f) {
+        var val = String(pal[f.key] === undefined ? "" : pal[f.key]);
+        var swatch = isColorLike(tidyColorInput(val)) ? tidyColorInput(val) : P.card;
+        children.push(h(
+          RN.View,
+          { key: "field-" + f.key, style: { marginBottom: 11 } },
+          h(
+            RN.View,
+            { key: "head", style: { flexDirection: "row", alignItems: "center", marginBottom: 5 } },
+            h(RN.View, { key: "swatch", style: { width: 20, height: 20, borderRadius: 6, backgroundColor: swatch, borderWidth: 1, borderColor: P.border, marginRight: 8 } }),
+            h(RN.Text, { key: "label", style: { color: P.text, fontSize: 13, fontWeight: "700" } }, f.label),
+            h(RN.Text, { key: "hint", style: { color: P.muted, fontSize: 10, marginLeft: 8, flex: 1 } }, f.hint)
+          ),
+          h(RN.TextInput, {
+            key: "input",
+            testID: "prism8-field-" + f.key,
+            style: {
+              backgroundColor: P.card, color: P.text, borderColor: P.border, borderWidth: 1,
+              borderRadius: 10, paddingHorizontal: 12, paddingVertical: 9,
+              fontSize: 13, fontFamily: mono
+            },
+            value: val,
+            onChangeText: function (t) { setPaletteField(f.key, t); },
+            autoCapitalize: "characters",
+            autoCorrect: false,
+            spellCheck: false,
+            placeholder: "#RRGGBB",
+            placeholderTextColor: P.muted,
+            selectionColor: P.accent
+          })
+        ));
+      })(COLOR_FIELDS[i]);
+    }
+
+    children.push(h(RN.Text, { key: "scale-title", style: { color: P.text, fontSize: 14, fontWeight: "800", marginTop: 8, marginBottom: 4 } }, "Global scaling"));
+    children.push(h(RN.Text, { key: "scale-sub", style: { color: P.muted, fontSize: 11, lineHeight: 16, marginBottom: 12 } }, "1 = unchanged. Font scale multiplies fontSize/lineHeight. Corner scale multiplies borderRadius (0 = square, 2 = chunky)."));
+
+    var scales = [
+      { key: "fontScale", label: "Font scale", hint: "0.70 – 1.60" },
+      { key: "radiusScale", label: "Corner scale", hint: "0 – 3" }
+    ];
+    for (var s = 0; s < scales.length; s++) {
+      (function (sc) {
+        children.push(h(
+          RN.View,
+          { key: "scale-" + sc.key, style: { marginBottom: 11 } },
+          h(
+            RN.View,
+            { key: "head", style: { flexDirection: "row", alignItems: "center", marginBottom: 5 } },
+            h(RN.Text, { key: "label", style: { color: P.text, fontSize: 13, fontWeight: "700" } }, sc.label),
+            h(RN.Text, { key: "hint", style: { color: P.muted, fontSize: 10, marginLeft: 8, flex: 1 } }, sc.hint)
+          ),
+          h(RN.TextInput, {
+            key: "input",
+            testID: "prism8-scale-" + sc.key,
+            style: {
+              backgroundColor: P.card, color: P.text, borderColor: P.border, borderWidth: 1,
+              borderRadius: 10, paddingHorizontal: 12, paddingVertical: 9,
+              fontSize: 13, fontFamily: mono
+            },
+            value: String(pal[sc.key] === undefined ? "1" : pal[sc.key]),
+            onChangeText: function (t) { setPaletteField(sc.key, t); },
+            keyboardType: "decimal-pad",
+            autoCorrect: false,
+            spellCheck: false,
+            placeholderTextColor: P.muted,
+            selectionColor: P.accent
+          })
+        ));
+      })(scales[s]);
+    }
+
+    children.push(button("Apply & Save", applyDrafts, { primary: true, fullWidth: true, marginBottom: 8, testID: "prism8-style-apply" }));
+    children.push(button("Revert drafts", revertDrafts, { fullWidth: true, testID: "prism8-style-revert" }));
+
+    return h(
+      RN.ScrollView,
+      { style: { flex: 1 }, contentContainerStyle: { padding: 14, paddingBottom: 44 }, keyboardShouldPersistTaps: "handled" },
+      children
+    );
+  }
+
+  /* --------------------------- Presets tab --------------------------- */
+
+  function renderPresetsTab() {
+    var cards = [];
+    for (var i = 0; i < PRESETS.length; i++) {
+      var p = PRESETS[i];
+      var isCurrent = config.preset === p.id;
+      var swatches = [p.palette.accent, p.palette.background, p.palette.card, p.palette.cardAlt, p.palette.text, p.palette.muted];
+      var dots = [];
+      for (var j = 0; j < swatches.length; j++) {
+        dots.push(h(RN.View, { key: p.id + "-dot-" + j, style: { width: 17, height: 17, borderRadius: 6, backgroundColor: swatches[j], borderWidth: 1, borderColor: P.border, marginRight: 5 } }));
+      }
+      cards.push(h(
+        RN.Pressable,
+        {
+          key: p.id,
+          testID: "prism8-preset-" + p.id,
+          onPress: (function (preset) { return function () { loadPreset(preset); }; })(p),
+          accessibilityRole: "button",
+          accessibilityLabel: "Load preset " + p.name,
+          style: { backgroundColor: P.card, borderWidth: 1, borderColor: isCurrent ? P.accent : P.border, borderRadius: 14, padding: 13, marginBottom: 10 }
+        },
+        h(
+          RN.View,
+          { style: { flexDirection: "row", alignItems: "center", marginBottom: 4 } },
+          h(RN.Text, { style: { color: P.text, fontSize: 15, fontWeight: "800", flex: 1 } }, p.name),
+          isCurrent ? h(RN.Text, { style: { color: P.accent, fontSize: 10, fontWeight: "800", letterSpacing: 0.8 } }, "ACTIVE") : h(RN.Text, { style: { color: P.muted, fontSize: 10, fontWeight: "700" } }, "LOAD")
+        ),
+        h(RN.Text, { style: { color: P.muted, fontSize: 12, lineHeight: 17, marginBottom: 9 } }, p.description),
+        h(RN.View, { style: { flexDirection: "row", alignItems: "center" } }, dots)
+      ));
+    }
+
+    var cheat = [];
+    for (var c = 0; c < CHEAT_SHEET.length; c++) {
+      cheat.push(h(RN.Text, { key: "cheat-" + c, style: { color: P.muted, fontSize: 11, lineHeight: 16, fontFamily: mono } }, CHEAT_SHEET[c]));
+    }
+
+    return h(
+      RN.ScrollView,
+      { style: { flex: 1 }, contentContainerStyle: { padding: 14, paddingBottom: 44 }, keyboardShouldPersistTaps: "handled" },
+      h(RN.Text, { style: { color: P.text, fontSize: 14, fontWeight: "800", marginBottom: 4 } }, "Presets"),
+      h(RN.Text, { style: { color: P.muted, fontSize: 11, lineHeight: 16, marginBottom: 12 } }, "Tapping a preset loads its palette and code into the editor as a draft. It does not touch the live theme until you tap Apply."),
+      cards,
+      h(
+        RN.View,
+        { style: { backgroundColor: P.card, borderWidth: 1, borderColor: P.border, borderRadius: 14, padding: 13, marginTop: 4, marginBottom: 12 } },
+        h(RN.Text, { style: { color: P.text, fontSize: 14, fontWeight: "800", marginBottom: 8 } }, "API cheat sheet"),
+        cheat
+      ),
+      button("Load default starter", loadDefaults, { fullWidth: true, marginBottom: 8, testID: "prism8-load-defaults" }),
+      h(RN.Text, { style: { color: P.muted, fontSize: 10, lineHeight: 15, textAlign: "center" } }, "Loading defaults is also a draft — tap Apply to save it.")
+    );
+  }
+
+  /* ----------------------------- Log tab ----------------------------- */
+
+  function renderLogTab() {
+    var lines = diagLines();
+    var blocks = [];
+    for (var i = 0; i < lines.length; i++) {
+      var isErr = i === lines.length - 1 && state.lastError;
+      blocks.push(h(RN.Text, { key: "diag-" + i, style: { color: isErr ? P.danger : P.muted, fontSize: 11, lineHeight: 16, fontFamily: mono, marginBottom: 2 } }, lines[i]));
+    }
+    blocks.push(h(RN.View, { key: "divider", style: { height: 1, backgroundColor: P.border, marginVertical: 12 } }));
+    blocks.push(h(RN.Text, { key: "log-title", style: { color: P.text, fontSize: 13, fontWeight: "800", marginBottom: 8 } }, "Event log"));
+    if (!logs.length) {
+      blocks.push(h(RN.Text, { key: "no-logs", style: { color: P.muted, fontSize: 12 } }, "No logs yet."));
+    } else {
+      for (var j = logs.length - 1; j >= 0; j--) {
+        var entry = logs[j];
+        var color = entry.level === "error" ? P.danger : (entry.level === "warn" ? P.warning : P.text);
+        blocks.push(h(RN.Text, { key: "log-" + j, style: { color: color, fontSize: 11, lineHeight: 16, fontFamily: mono, marginBottom: 4 } }, "[" + entry.t + "] " + entry.msg));
+      }
+    }
+    return h(
+      RN.ScrollView,
+      { style: { flex: 1 }, contentContainerStyle: { padding: 14, paddingBottom: 44 } },
+      h(RN.Text, { style: { color: P.text, fontSize: 14, fontWeight: "800", marginBottom: 8 } }, "Runtime diagnostics"),
+      blocks
+    );
+  }
+
+  function renderTab(id, label) {
+    var active = tabS[0] === id;
+    return h(
+      RN.Pressable,
+      {
+        key: id,
+        testID: "prism8-tab-" + id,
+        onPress: function () { tabS[1](id); },
+        accessibilityRole: "tab",
+        accessibilityState: { selected: active },
+        style: {
+          flex: 1, paddingVertical: 10, alignItems: "center", justifyContent: "center",
+          backgroundColor: active ? P.accent : "transparent",
+          borderRadius: 10, marginHorizontal: 2
+        }
+      },
+      h(RN.Text, { style: { color: active ? P.accentText : P.muted, fontSize: 12, fontWeight: "800", letterSpacing: 0.3 } }, label)
+    );
+  }
+
+  /* ----------------------------- layout ----------------------------- */
+
+  var header = h(
+    RN.View,
+    {
+      key: "header",
+      style: {
+        flexDirection: "row", alignItems: "center",
+        paddingHorizontal: 14, paddingVertical: 10,
+        backgroundColor: P.card, borderBottomWidth: 1, borderColor: P.border
+      }
+    },
+    h(
+      RN.View,
+      { key: "titles", style: { flex: 1, paddingRight: 8 } },
+      h(RN.Text, { key: "title", style: { color: P.text, fontSize: 19, fontWeight: "800", letterSpacing: 0.2 } }, "Prism 8"),
+      h(RN.Text, { key: "sub", style: { color: P.muted, fontSize: 11, marginTop: 1 } }, "Theme Jailbreak · live code studio")
+    ),
+    button("Apply", applyDrafts, { key: "apply", primary: true, marginRight: 7, padH: 14, testID: "prism8-apply" }),
+    button("Done", function () { props.onClose(); }, { key: "done", testID: "prism8-close" })
+  );
+
+  var msg = msgS[0];
+  var strip = null;
+  if (msg && msg.text) {
+    var msgColor = msg.kind === "error" ? "#FFFFFF" : (msg.kind === "ok" ? P.success : P.muted);
+    strip = h(
+      RN.View,
+      {
+        key: "message",
+        testID: "prism8-message",
+        style: {
+          paddingHorizontal: 14, paddingVertical: 8,
+          backgroundColor: msg.kind === "error" ? P.danger : P.cardAlt,
+          borderBottomWidth: 1, borderColor: msg.kind === "error" ? P.danger : P.border
+        }
+      },
+      h(RN.Text, { testID: "prism8-message-text", style: { color: msgColor, fontSize: 12, lineHeight: 17, fontWeight: msg.kind === "error" ? "600" : "500" } }, msg.text)
+    );
+  }
+
+  var tabs = h(
+    RN.View,
+    { key: "tabs", style: { flexDirection: "row", paddingHorizontal: 10, paddingVertical: 6, backgroundColor: P.background } },
+    renderTab("code", "Code"),
+    renderTab("style", "Style"),
+    renderTab("presets", "Presets"),
+    renderTab("log", "Log")
+  );
+
+  var tab = tabS[0];
+  var body = tab === "style" ? renderStyleTab() : (tab === "presets" ? renderPresetsTab() : (tab === "log" ? renderLogTab() : renderCodeTab()));
+
+  var inner = h(
+    RN.SafeAreaView || RN.View,
+    { style: { flex: 1, backgroundColor: P.background } },
+    h(
+      RN.KeyboardAvoidingView || RN.View,
+      {
+        style: { flex: 1 },
+        behavior: (RN.Platform && RN.Platform.OS === "ios") ? "padding" : undefined
+      },
+      header,
+      strip,
+      tabs,
+      h(RN.View, { key: "body", style: { flex: 1 } }, body)
+    )
+  );
+
+  if (RN.Modal) {
+    return h(
+      RN.Modal,
+      {
+        visible: true,
+        animationType: "slide",
+        presentationStyle: "fullScreen",
+        statusBarTranslucent: true,
+        onRequestClose: function () { props.onClose(); }
+      },
+      inner
+    );
+  }
+
+  return h(RN.View, { style: { position: "absolute", left: 0, right: 0, top: 0, bottom: 0, zIndex: 10000, backgroundColor: P.background } }, inner);
+}
+
+/* ===== settings.js ===== */
+/* ==========================================================================
+ * Prism 8 — runtime wiring, Settings row injection and wrapper
+ * ========================================================================== */
+
+function interop(ex) {
+  if (!ex) return ex;
+  try {
+    if (ex.__esModule && ex.default !== undefined) return ex.default;
+  } catch (e) {}
+  return ex;
+}
+
+function looksLikeJsxExport(ex) {
+  if (!ex || typeof ex !== "object") return false;
+  try {
+    if (typeof ex.createElement === "function") return false;
+    return typeof ex.jsx === "function" || typeof ex.jsxs === "function" || typeof ex.jsxDEV === "function";
+  } catch (e) {
+    return false;
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * React
+ * -------------------------------------------------------------------------- */
+
+function reactScore(c) {
+  if (!c || (typeof c !== "object" && typeof c !== "function")) return -1;
+  try {
+    if (typeof c.createElement !== "function") return -1;
+    if (typeof c.useState !== "function" || typeof c.useRef !== "function" || typeof c.useEffect !== "function") return -1;
+    var score = 10;
+    if (typeof c.version === "string") score += 5;
+    if (typeof c.Component === "function") score += 3;
+    if (typeof c.cloneElement === "function") score += 2;
+    if (c.Fragment !== undefined) score += 2;
+    return score;
+  } catch (e) {
+    return -1;
+  }
+}
+
+function patchCreateElement(target) {
+  if (!target || typeof target.createElement !== "function") return false;
+  if (state.ceTargets.indexOf(target) !== -1) return false;
+  var orig = target.createElement;
+  if (orig.__prism8CreateElement) {
+    state.ceTargets.push(target);
+    return false;
+  }
+  // NOTE: the second parameter is the element's props, NOT the module config.
+  // It must not shadow the module-level `config` object: decoration depends on
+  // config.enabled (the master switch), and classic createElement() calls from
+  // the app need full remapping just like JSX runtime calls do.
+  var hooked = function prism8CreateElement(type, props) {
+    if (state.shutdown) return orig.apply(this, arguments);
+    var args = [];
+    for (var i = 2; i < arguments.length; i++) args.push(arguments[i]);
+    try {
+      if (!config.enabled) {
+        var mappedType = mapType(type);
+        if (mappedType === type) return orig.apply(this, arguments);
+        var a2 = [mappedType, props];
+        for (var j = 0; j < args.length; j++) a2.push(args[j]);
+        return orig.apply(this, a2);
+      }
+      var res = decorateCreate(type, props, args);
+      return orig.call(this, res.type, res.props);
+    } catch (e) {
+      return orig.apply(this, arguments);
+    }
+  };
+  hooked.__prism8CreateElement = true;
+  hooked.__prism8Orig = orig;
+  try {
+    target.createElement = hooked;
+  } catch (e1) {
+    try {
+      Object.defineProperty(target, "createElement", {
+        value: hooked, enumerable: true, configurable: true, writable: true
+      });
+    } catch (e2) {
+      return false;
+    }
+  }
+  if (!target.__prism8OrigCE) {
+    try { target.__prism8OrigCE = orig; } catch (e3) {}
+  }
+  state.ceTargets.push(target);
+  return true;
+}
+
+function ensureReact() {
+  if (state.React) return;
+  var best = null;
+  var bestScore = -1;
+  var targets = [];
+  function consider(c) {
+    var sc = reactScore(c);
+    if (sc < 0) return;
+    if (targets.indexOf(c) === -1) targets.push(c);
+    if (sc > bestScore) {
+      bestScore = sc;
+      best = c;
+    }
+  }
+  eachRecord(function (rec) {
+    consider(rec.exports);
+    if (rec.exports && typeof rec.exports === "object" && rec.exports.default && rec.exports.default !== rec.exports) {
+      consider(rec.exports.default);
+    }
+  });
+  if (!best) return;
+  state.React = best;
+  state.createElement = best.__prism8OrigCE || best.createElement;
+  try { state.Fragment = best.Fragment || null; } catch (e) {}
+  var patched = 0;
+  for (var i = 0; i < targets.length; i++) {
+    if (patchCreateElement(targets[i])) patched++;
+  }
+  log("React found (createElement hooks: " + patched + ", version " + (best.version || "?") + ")");
+}
+
+function hookReactTargets() {
+  // Also catch React copies that initialize after the first React module.
+  eachRecord(function (rec) {
+    var ex = rec.exports;
+    if (rec.id && state.ceTargets.length > 0 && rec.initialized === false) return;
+    if (reactScore(ex) >= 0) patchCreateElement(ex);
+    if (ex && typeof ex === "object" && ex.default && ex.default !== ex && reactScore(ex.default) >= 0) {
+      patchCreateElement(ex.default);
+    }
+  });
+  state.createElementHookCount = state.ceTargets.length;
+}
+
+/* --------------------------------------------------------------------------
+ * React Native
+ * -------------------------------------------------------------------------- */
+
+var RN_WEIGHTS = {
+  View: 4, Text: 4, TextInput: 2, Pressable: 2, ScrollView: 2, Modal: 1,
+  SafeAreaView: 1, KeyboardAvoidingView: 1, StyleSheet: 1, Platform: 1,
+  TouchableOpacity: 1, Image: 1, Alert: 1, Switch: 1
+};
+
+function rnScore(c) {
+  if (!c || (typeof c !== "object" && typeof c !== "function")) return -1;
+  try {
+    if (typeof c.createElement === "function") return -1;
+  } catch (e0) {}
+  var score = 0;
+  var hasView = false;
+  var hasText = false;
+  for (var k in RN_WEIGHTS) {
+    if (!hasOwn(RN_WEIGHTS, k)) continue;
+    try {
+      if (c[k] !== undefined) {
+        score += RN_WEIGHTS[k];
+        if (k === "View") hasView = true;
+        if (k === "Text") hasText = true;
+      }
+    } catch (e) {}
+  }
+  if (!hasView || !hasText) return -1;
+  return score;
+}
+
+function ensureRN() {
+  if (state.RN) return;
+  var best = null;
+  var bestScore = -1;
+  function consider(c) {
+    var sc = rnScore(c);
+    if (sc > bestScore) {
+      bestScore = sc;
+      best = c;
+    }
+  }
+  eachRecord(function (rec) {
+    consider(rec.exports);
+    if (rec.exports && typeof rec.exports === "object" && rec.exports.default && rec.exports.default !== rec.exports) {
+      consider(rec.exports.default);
+    }
+  });
+  if (!best) return;
+  state.RN = best;
+  log("React Native found (score " + bestScore + ")");
+}
+
+/* --------------------------------------------------------------------------
+ * JSX runtime hooks
+ * -------------------------------------------------------------------------- */
+
+function patchJsxTarget(ex) {
+  if (!looksLikeJsxExport(ex)) return 0;
+  if (state.jsxTargets.indexOf(ex) !== -1) return 0;
+  state.jsxTargets.push(ex);
+  var names = ["jsx", "jsxs", "jsxDEV"];
+  var count = 0;
+  for (var i = 0; i < names.length; i++) {
+    (function (name) {
+      var orig;
+      try { orig = ex[name]; } catch (e) { return; }
+      if (typeof orig !== "function") return;
+      if (orig.__prism8Jsx) {
+        count++;
+        return;
+      }
+      var wrapped = function prism8Jsx(type, props, key) {
+        if (state.shutdown) return orig.apply(this, arguments);
+        try {
+          var res = decorate(type, props);
+          if (name === "jsxDEV") {
+            return orig.call(this, res.type, res.props, key, arguments[3], arguments[4], arguments[5]);
+          }
+          return orig.call(this, res.type, res.props, key);
+        } catch (e) {
+          return orig.apply(this, arguments);
+        }
+      };
+      wrapped.__prism8Jsx = true;
+      wrapped.__prism8Orig = orig;
+      var ok = false;
+      try {
+        ex[name] = wrapped;
+        ok = ex[name] === wrapped;
+      } catch (e1) {}
+      if (!ok) {
+        try {
+          Object.defineProperty(ex, name, {
+            value: wrapped, enumerable: true, configurable: true, writable: true
+          });
+          ok = true;
+        } catch (e2) {}
+      }
+      if (ok) count++;
+    })(names[i]);
+  }
+  if (count > 0) {
+    state.jsxHookCount += count;
+    state.idsDirty = true;
+    log("JSX runtime hooked (" + count + " function(s))");
+  }
+  return count;
+}
+
+function hookJsxModules() {
+  eachRecord(function (rec) {
+    var ex = rec.exports;
+    patchJsxTarget(ex);
+    if (ex && typeof ex === "object" && ex.default && ex.default !== ex) patchJsxTarget(ex.default);
+  });
+}
+
+/* --------------------------------------------------------------------------
+ * Settings page wrapper
+ * -------------------------------------------------------------------------- */
+
+function mapType(type) {
+  if (state.OrigSettings && state.WrappedSettings && type === state.OrigSettings) return state.WrappedSettings;
+  return type;
+}
+
+function settingsComponentName(f) {
+  if (!f) return "";
+  if (typeof f === "function") return String(f.displayName || f.name || "");
+  if (typeof f === "object") {
+    try {
+      if (f.displayName) return String(f.displayName);
+      var inner = f.type || f.render;
+      if (inner && inner !== f) return settingsComponentName(inner);
+    } catch (e) {}
+  }
+  return "";
+}
+
+function isRenderableComponent(f) {
+  if (typeof f === "function") return true;
+  if (!f || typeof f !== "object") return false;
+  try {
+    if (f.$$typeof === undefined) return false;
+    var inner = f.type || f.render;
+    return typeof inner === "function" || isRenderableComponent(inner);
+  } catch (e) {
+    return false;
+  }
+}
+
+function isClassComponent(f) {
+  return typeof f === "function" && !!(f.prototype && f.prototype.isReactComponent);
+}
+
+// Function components are invoked directly so the rendered element tree can be
+// walked and the Prism row injected into the Settings ScrollView (same trick
+// Parasy8 uses). Classes, memo() and forwardRef() objects cannot be called that
+// way; for those we hand them to React via h(Orig, props) and rely on the
+// floating button, since their inner tree is not visible before React renders.
+function isDirectlyCallable(f) {
+  return typeof f === "function" && !isClassComponent(f);
+}
+
+function deriveSettingsOrig(ex) {
+  if (!ex) return null;
+  function ok(f) {
+    return isRenderableComponent(f) &&
+      settingsComponentName(f) === "SettingsPage" &&
+      !f.__p8wrapped;
+  }
+  if (ok(ex)) return ex;
+  if (typeof ex === "object") {
+    try {
+      if (ok(ex.default)) return ex.default;
+      if (ok(ex.SettingsPage)) return ex.SettingsPage;
+      if (ex.default && typeof ex.default === "object") {
+        if (ok(ex.default.default)) return ex.default.default;
+        if (ok(ex.default.SettingsPage)) return ex.default.SettingsPage;
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+
+function findSettingsCandidate() {
+  var found = null;
+  eachRecord(function (rec) {
+    if (found) return;
+    var orig = deriveSettingsOrig(rec.exports);
+    if (orig) found = { rec: rec, orig: orig };
+  });
+  return found;
+}
+
+function replaceSettingsOn(holder, Orig, Wrapped) {
+  if (!holder) return;
+  if (typeof holder === "function") return;
+  try {
+    if (holder.default === Orig) holder.default = Wrapped;
+  } catch (e) {
+    try {
+      Object.defineProperty(holder, "default", {
+        value: Wrapped, enumerable: true, configurable: true, writable: true
+      });
+    } catch (e2) {}
+  }
+  try {
+    if (holder.SettingsPage === Orig) holder.SettingsPage = Wrapped;
+  } catch (e3) {}
+  try {
+    if (holder.default && typeof holder.default === "object" && holder.default.default === Orig) {
+      holder.default.default = Wrapped;
+    }
+  } catch (e4) {}
+}
+
+function ensureSettings() {
+  if (state.WrappedSettings) return;
+  var found = findSettingsCandidate();
+  if (!found) return;
+  var Orig = found.orig;
+  var rec = found.rec;
+  var Wrapped = makeSettingsWrapper(Orig);
+  state.OrigSettings = Orig;
+  state.WrappedSettings = Wrapped;
+  state.settingsFoundAt = Date.now();
+
+  replaceSettingsOn(rec.exports, Orig, Wrapped);
+  try {
+    if (rec.raw && rec.raw.exports) {
+      if (rec.raw.exports === Orig) rec.raw.exports = Wrapped;
+      else replaceSettingsOn(rec.raw.exports, Orig, Wrapped);
+    }
+  } catch (e0) {}
+  try {
+    if (rec.exports === Orig) rec.exports = Wrapped;
+  } catch (e1) {}
+  // Also patch every mirror copy of the exports holder that points at Orig.
+  eachRecord(function (r) {
+    if (r === rec) return;
+    replaceSettingsOn(r.exports, Orig, Wrapped);
+    try {
+      if (r.raw && r.raw.exports) replaceSettingsOn(r.raw.exports, Orig, Wrapped);
+    } catch (e2) {}
+  });
+
+  state.idsDirty = true;
+  log("SettingsPage wrapped");
+}
+
+function uiGetTheme(props) {
+  props = props || {};
+  try {
+    if (props.route && props.route.params && props.route.params.theme) return props.route.params.theme;
+    if (props.route && props.route.route && props.route.route.params && props.route.route.params.theme) return props.route.route.params.theme;
+    if (props.params && props.params.theme) return props.params.theme;
+    if (props.theme) return props.theme;
+  } catch (e) {}
+  return null;
+}
+
+function makeSettingsWrapper(Orig) {
+  function PrismSettingsPage(props) {
+    state.settingsRenders++;
+    props = props || {};
+    var appTheme = null;
+    try {
+      appTheme = uiGetTheme(props);
+      if (appTheme) registerTheme(appTheme, true);
+      if (appTheme) checkThemeHolder(appTheme, 0);
+    } catch (e) {}
+
+    var direct = isDirectlyCallable(Orig);
+    var origEl = null;
+    try {
+      origEl = direct ? Orig(props) : h(Orig, props);
+    } catch (e0) {
+      pushLog("SettingsPage render failed: " + errMsg(e0), "error");
+      origEl = null;
+    }
+
+    var withRow = origEl;
+    if (direct) {
+      var row = null;
+      try {
+        row = buildSettingsSection();
+      } catch (e1) {
+        pushLog("Settings row build failed: " + errMsg(e1), "error");
+      }
+      if (row) {
+        try {
+          withRow = injectSection(origEl, row);
+          var injected = withRow !== origEl;
+          state.rowInjected = injected;
+          if (!injected) state.rowInjectFails++;
+        } catch (e2) {
+          state.rowInjected = false;
+          state.rowInjectFails++;
+        }
+      }
+    } else if (!state.nonFunctionSettingsLogged) {
+      state.nonFunctionSettingsLogged = true;
+      pushLog("SettingsPage is a class/memo/forwardRef component: row injection skipped, use the floating Prism button", "warn");
+    }
+
+    var host = h(StudioHost, { key: "prism8-host" });
+    var F = state.Fragment;
+    if (F) return h(F, null, withRow, host);
+    return [withRow, host];
+  }
+  PrismSettingsPage.__p8wrapped = true;
+  try {
+    Object.defineProperty(PrismSettingsPage, "name", { value: "SettingsPage", configurable: true });
+    Object.defineProperty(PrismSettingsPage, "displayName", { value: "SettingsPage", configurable: true });
+  } catch (e) {}
+  return PrismSettingsPage;
+}
+
+function buildSettingsSection() {
+  var RN = state.RN;
+  if (!RN) return null;
+  var P = uiPalette();
+  var header = h(
+    RN.Text,
+    {
+      key: "prism8-header",
+      style: { color: P.muted, fontSize: 11, fontWeight: "700", letterSpacing: 1.1, marginLeft: 32, marginTop: 20, marginBottom: 8 }
+    },
+    "PRISM 8"
+  );
+  var label = h(RN.Text, { key: "prism8-label", style: { color: P.text, fontSize: 16, fontWeight: "700" } }, "Prism 8 · Theme Jailbreak");
+  var sub = h(RN.Text, { key: "prism8-sub", style: { color: P.muted, fontSize: 12, marginTop: 2 } }, "Code-driven themes, live editor and element rules");
+  var textCol = h(RN.View, { key: "prism8-textcol", style: { flex: 1, paddingRight: 8 } }, label, sub);
+  var icon = h(
+    RN.View,
+    {
+      key: "prism8-icon",
+      style: {
+        width: 38, height: 38, borderRadius: 12, backgroundColor: P.accent,
+        alignItems: "center", justifyContent: "center", marginRight: 12
+      }
+    },
+    h(RN.Text, { style: { color: P.accentText, fontSize: 21, fontWeight: "800", lineHeight: 24 } }, "✦")
+  );
+  var chevron = h(RN.Text, { key: "prism8-chevron", style: { color: P.muted, fontSize: 22, marginLeft: 4 } }, "›");
+  return h(
+    RN.View,
+    { key: "prism8-section" },
+    header,
+    h(
+      RN.Pressable,
+      {
+        testID: "prism8-settings-row",
+        onPress: function () { openStudio(); },
+        accessibilityRole: "button",
+        accessibilityLabel: "Open Prism 8 Theme Studio",
+        style: {
+          marginHorizontal: 16, marginBottom: 30, padding: 14, borderRadius: 16,
+          backgroundColor: P.card, borderWidth: 1, borderColor: P.border,
+          flexDirection: "row", alignItems: "center"
+        }
+      },
+      icon,
+      textCol,
+      chevron
+    )
+  );
+}
+
+function isScrollViewType(tag) {
+  if (!tag) return false;
+  try {
+    if (typeof tag === "string") return /scrollview/i.test(tag);
+    if (typeof tag === "function") return /scrollview/i.test(tag.name || tag.displayName || "");
+    if (typeof tag === "object") {
+      var n = (tag.displayName || "") + " " + (tag.name || "") + " " + ((tag.render && (tag.render.name || tag.render.displayName)) || "") + " " + (typeof tag.type === "string" ? tag.type : "");
+      return /scrollview/i.test(n);
+    }
+  } catch (e) {}
+  return false;
+}
+
+function collectScrollViews(node, out) {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (var a = 0; a < node.length; a++) collectScrollViews(node[a], out);
+    return;
+  }
+  if (node.props && isScrollViewType(node.type)) out.push(node);
+  var ch = node.props && node.props.children;
+  if (Array.isArray(ch)) {
+    for (var i = 0; i < ch.length; i++) collectScrollViews(ch[i], out);
+  } else if (ch && typeof ch === "object") {
+    collectScrollViews(ch, out);
+  }
+}
+
+function appendToScrollView(scrollEl, section) {
+  var R = state.React;
+  var existing = scrollEl.props && scrollEl.props.children;
+  var list = [];
+  if (Array.isArray(existing)) list = existing.slice();
+  else if (existing !== undefined && existing !== null) list = [existing];
+  list.push(section);
+  if (R && typeof R.cloneElement === "function") {
+    return R.cloneElement(scrollEl, { children: list });
+  }
+  return h(scrollEl.type, assign({}, scrollEl.props, { children: list, key: scrollEl.key }));
+}
+
+function replaceNode(root, target, newEl) {
+  if (!root || typeof root !== "object") return root;
+  if (root === target) return newEl;
+  var R = state.React;
+  var cs = root.props && root.props.children;
+  if (Array.isArray(cs)) {
+    var changed = false;
+    var out = [];
+    for (var i = 0; i < cs.length; i++) {
+      if (cs[i] === target) {
+        out.push(newEl);
+        changed = true;
+      } else {
+        var r = replaceNode(cs[i], target, newEl);
+        if (r !== cs[i]) changed = true;
+        out.push(r);
+      }
+    }
+    if (changed && R && typeof R.cloneElement === "function") {
+      return R.cloneElement(root, { children: out });
+    }
+  } else if (cs && typeof cs === "object") {
+    var r2 = replaceNode(cs, target, newEl);
+    if (r2 !== cs && R && typeof R.cloneElement === "function") {
+      return R.cloneElement(root, { children: r2 });
+    }
+  }
+  return root;
+}
+
+function injectSection(tree, section) {
+  if (!tree || typeof tree !== "object") return tree;
+  var scrollers = [];
+  collectScrollViews(tree, scrollers);
+  if (!scrollers.length) return tree;
+  var chosen = null;
+  for (var i = 0; i < scrollers.length; i++) {
+    if (scrollers[i].props && scrollers[i].props.horizontal !== true) {
+      chosen = scrollers[i];
+      break;
+    }
+  }
+  if (!chosen) chosen = scrollers[0];
+  var next = appendToScrollView(chosen, section);
+  if (!next) return tree;
+  return replaceNode(tree, chosen, next);
+}
+
+/* --------------------------------------------------------------------------
+ * wire() — one idempotent pass that connects everything it can find
+ * -------------------------------------------------------------------------- */
+
+function isRuntimeReady() {
+  return !!(state.React && state.RN && state.WrappedSettings);
+}
+
+function wire(force) {
+  if (state.shutdown) return;
+  var now = Date.now();
+  if (!force && now - state.wireLastAt < 35) {
+    scheduleKick();
+    return;
+  }
+  state.wireLastAt = now;
+
+  if (!state.React) ensureReact();
+  if (state.React) hookReactTargets();
+  if (!state.RN) ensureRN();
+  hookJsxModules();
+  harvestThemes();
+  if (!state.WrappedSettings) ensureSettings();
+  if (state.idsDirty) scheduleSaveIds();
+
+  if (isRuntimeReady()) {
+    if (!state.ready) {
+      state.ready = true;
+      log("Runtime ready (mirror=" + mirrorCount() + ")");
+    }
+    if (typeof runtime.onReady === "function") runtime.onReady();
+  }
+}
+
+/* ===== entry.js ===== */
+/* ==========================================================================
+ * Prism 8 — entry: boot sequence, saved code, public API
+ * ========================================================================== */
+
+function onConfigLoaded() {
+  state.configLoaded = true;
+  ensureBaseEnv();
+  maybeRunSaved();
+}
+
+function maybeRunSaved() {
+  if (!state.configLoaded || !state.ready || state.savedApplied || state.shutdown) return;
+  state.savedApplied = true;
+  var res = runSnippet(config.code, config.palette);
+  if (!res.ok) {
+    state.lastError = res.error;
+    pushLog("Saved code failed on boot: " + res.error, "error");
+  } else {
+    pushLog("Theme active: " + res.env.rules.length + " rule(s), " + res.env.transformers.length + " element hook(s)");
+  }
+}
+
+runtime.onReady = function () {
+  maybeRunSaved();
+};
+
+runtime.onConfigLoaded = onConfigLoaded;
+
+function pollReq() {
+  if (state.shutdown || state.scanStarted) return;
+  if (state.idsGate && getReq()) {
+    startScan();
+    return;
+  }
+  state.reqPollTries++;
+  if (state.reqPollTries < 480) schedule(pollReq, 250);
+}
+
+function boot() {
+  if (state.started || state.shutdown) return;
+  state.started = true;
+  state.periodicWire = true;
+  installSpy();
+
+  var gateOpened = false;
+  function openGate() {
+    if (gateOpened) return;
+    gateOpened = true;
+    state.idsGate = true;
+    pollReq();
+  }
+
+  loadCachedIds().then(function () {
+    openGate();
+  }, function () {
+    openGate();
+  });
+
+  loadConfig().then(function () {
+    runtime.onConfigLoaded();
+  }, function () {
+    runtime.onConfigLoaded();
+  });
+
+  // Do not wait forever for storage: open the discovery gate after 350 ms.
+  schedule(openGate, 350);
+  schedule(function () { wire(true); }, 60);
+  schedule(function () { wire(true); }, 250);
+  schedule(function () { wire(true); }, 800);
+  schedule(function () { wire(true); }, 2000);
+  schedule(function () { wire(true); }, 5000);
+
+  var wireStartedAt = Date.now();
+  repeat(function () {
+    if (Date.now() - wireStartedAt > 90000) return;
+    wire(true);
+  }, 900);
+
+  pollReq();
+}
+
+/* --------------------------------------------------------------------------
+ * Public runtime API (also available to snippets via api.* / Prism.*)
+ * -------------------------------------------------------------------------- */
+
+runtime.open = openStudio;
+runtime.close = closeStudio;
+runtime.applyFromStudio = applyFromStudio;
+runtime.resetAll = resetAll;
+runtime.importConfig = importConfig;
+runtime.exportConfig = exportConfig;
+runtime.diagnostics = diagnostics;
+runtime.reapply = function () {
+  var res = runSnippet(config.code, config.palette);
+  if (!res.ok) state.lastError = res.error;
+  else state.lastError = null;
+  return { ok: res.ok, error: res.error || null };
+};
+
+runtime.shutdown = function () {
+  state.shutdown = true;
+  clearRuntimeTimers();
+  try {
+    if (Map.prototype.get && Map.prototype.get.__prism8Spy) {
+      Map.prototype.get = Map.prototype.get.__prism8Orig;
+    }
+  } catch (e) {}
+  try {
+    for (var i = 0; i < state.ceTargets.length; i++) {
+      try {
+        var t = state.ceTargets[i];
+        if (t && t.createElement && t.createElement.__prism8CreateElement && t.__prism8OrigCE) {
+          t.createElement = t.__prism8OrigCE;
+        }
+      } catch (e2) {}
+    }
+  } catch (e3) {}
+  try {
+    var names = ["jsx", "jsxs", "jsxDEV"];
+    for (var j = 0; j < state.jsxTargets.length; j++) {
+      var ex = state.jsxTargets[j];
+      for (var k = 0; k < names.length; k++) {
+        try {
+          if (ex && ex[names[k]] && ex[names[k]].__prism8Jsx) {
+            ex[names[k]] = ex[names[k]].__prism8Orig;
+          }
+        } catch (e4) {}
+      }
+    }
+  } catch (e5) {}
+};
+
+runtime._internals = {
+  decorate: decorate,
+  decorateCreate: decorateCreate,
+  runSnippet: runSnippet,
+  registerTheme: registerTheme,
+  remapStyle: remapStyle,
+  looksLikeTheme: looksLikeTheme,
+  getSettingsWrapper: function () { return state.WrappedSettings; },
+  getOrigSettings: function () { return state.OrigSettings; },
+  getThemeTokens: function () { return shallowCopy(tokenByColor); },
+  mirror: mirror
+};
+
+try { g.Prism8 = runtime; } catch (e) {}
+
+boot();
+})();
+
+return {
+  id: "prism8-theme-jailbreak",
+  name: "Prism 8 — Theme Jailbreak",
+  author: "Prism 8",
+  version: "1.0.0",
+  description: "Prism 8 — a code-driven theme studio and appearance-jailbreak module for 8SPINE on iOS.",
+  labels: ["THEME","CODE","CUSTOMIZATION","IOS"],
+  automaticStreaming: false,
+  noPrefetch: true,
+  noStreamCache: true,
+  searchTracks: function () {
+    return Promise.resolve({ tracks: [], total: 0 });
+  },
+  getTrackStreamUrl: function () {
+    return Promise.reject(new Error("Prism 8 is a UI-only module and has no audio streams."));
+  },
+  getTrackDownloadUrl: function () {
+    return Promise.reject(new Error("Prism 8 is a UI-only module and has no downloads."));
+  }
+};
